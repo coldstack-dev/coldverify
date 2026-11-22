@@ -652,7 +652,7 @@ class ProofMustExerciseTheChange(unittest.TestCase):
     def test_repro_a_constant_bump_is_not_proof(self):
         code, receipt = self.gate(self.BASE_APP.replace('VERSION = 1', 'VERSION = 2'), self.VERSION_TEST)
         self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'))
-        self.assertIn('proof does not exercise the change', receipt['error'])
+        self.assertIn('python-coverage-not-runner-observed', receipt['error'])
         self.assertEqual([(t['base_exit'], t['head_exit'], t['kind']) for t in receipt['tests']], [(1, 0, 'unproven')])
 
     def test_changed_code_run_only_while_importing_is_not_proof(self):
@@ -660,7 +660,7 @@ class ProofMustExerciseTheChange(unittest.TestCase):
             with self.subTest(value=value):
                 code, receipt = self.gate(self.BASE_APP.replace('VERSION = 1', 'VERSION = ' + value), self.VERSION_TEST)
                 self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'))
-                self.assertIn('proof does not exercise the change', receipt['error'])
+                self.assertIn('python-coverage-not-runner-observed', receipt['error'])
 
     def test_compat_runs_keep_their_existing_verdict(self):
         code, receipt = self.gate(self.BASE_APP.replace('VERSION = 1', 'VERSION = 2'), self.VERSION_TEST, exercised=False)
@@ -670,7 +670,7 @@ class ProofMustExerciseTheChange(unittest.TestCase):
     def test_a_constant_test_beside_a_real_fix_is_still_not_proof(self):
         code, receipt = self.gate(self.FIXED_LOGIN, self.VERSION_TEST)
         self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'))
-        self.assertIn('proof does not exercise the change', receipt['error'])
+        self.assertIn('python-coverage-not-runner-observed', receipt['error'])
 
     def test_candidate_hit_reports_are_not_strict_proof(self):
         from unittest.mock import patch
@@ -701,6 +701,7 @@ class ProofMustExerciseTheChange(unittest.TestCase):
     def test_a_real_python_replay_records_both_exits_without_proof(self):
         code, receipt = self.gate(self.FIXED_LOGIN, self.LOGIN_TEST)
         self.assert_unobserved_replay(code, receipt)
+        self.assertIn("the runner cannot observe which changed Python lines executed", receipt['error'])
 
     def test_a_fix_run_through_a_python_subprocess_replays_without_proof(self):
         test = ('import os, subprocess, sys, unittest\nROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n'

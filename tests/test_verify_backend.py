@@ -71,6 +71,8 @@ SHA = 'a' * 40
 COLDBOX_API = '''#!/usr/bin/env bash
 echo "coldbox $1 $2" >> "$SHIM_CALLS"
 case "$1 $2" in
+  "api version")
+    printf '{"interface": "%s", "backend": "%s"}\\n' "${FAKE_API_INTERFACE:-cold.exec/v0}" "${FAKE_API_BACKEND:-coldbox}" ;;
   "api submit")
     [ "$*" = "api submit --repo me/app --sha $FAKE_SHA" ] || exit 2
     echo '{"id": "cbx-1-abcdef-app", "receipt": "/var/lib/coldbox/receipts/cbx-1-abcdef-app.json"}' ;;
@@ -78,14 +80,21 @@ case "$1 $2" in
     [ -n "$FAKE_STATUS_BYTES" ] && { printf "$FAKE_STATUS_BYTES"; exit 0; }
     read -r state rest < "$FAKE_API_STATES"
     [ -n "$rest" ] && echo "$rest" > "$FAKE_API_STATES"
-    printf '{"id": "%s", "receipt": "r", "state": "%s"}\\n' "$3" "$state" ;;
-  "api receipt")
+    printf '{"id": "%s", "receipt": "r", "state": "%s"}\\n' "${FAKE_STATUS_ID:-$3}" "$state" ;;
+  "api evidence")
+    [ "$3" = 'cbx-1-abcdef-app' ] || exit 2
     code=${FAKE_RECEIPT_EXIT:-0}
     case $code in
       0|1) verdict=pass; [ "$code" = 1 ] && verdict=fail
-           printf '{"schema": "%s", "id": "%s", "verdict": "%s", "repo": "%s", "sha": "%s"}\\n' "${FAKE_RECEIPT_SCHEMA:-coldbox.receipt/v1}" "${FAKE_RECEIPT_ID:-$3}" \\
+           printf '{"schema": "%s", "interface": "%s", "receipt": {"schema": "%s", "id": "%s", "verdict": "%s", "repo": "%s", "sha": "%s"}}\\n' \\
+             "${FAKE_EVIDENCE_SCHEMA:-coldbox.evidence/v1}" "${FAKE_EVIDENCE_INTERFACE:-cold.exec/v0}" "${FAKE_RECEIPT_SCHEMA:-coldbox.receipt/v1}" "${FAKE_RECEIPT_ID:-$3}" \\
              "${FAKE_RECEIPT_VERDICT:-$verdict}" "${FAKE_RECEIPT_REPO:-me/app}" "${FAKE_RECEIPT_SHA:-$FAKE_SHA}" ;;
-      125) printf '{"schema": "coldbox.receipt/v1", "id": "%s", "verdict": "incomplete", "repo": "me/app", "sha": "%s", "checks": [], "cause": "infra_error", "error": "fatal: could not read Username"}\\n' "$3" "$FAKE_SHA" ;;
+      125) read -r state _ < "$FAKE_API_STATES"
+           if [ "$state" = failed ]; then
+             echo "coldbox: $3 ended without a receipt" >&2
+           else
+             printf '{"schema": "coldbox.evidence/v1", "interface": "cold.exec/v0", "receipt": {"schema": "coldbox.receipt/v1", "id": "%s", "verdict": "incomplete", "repo": "me/app", "sha": "%s", "checks": [], "cause": "infra_error", "error": "fatal: could not read Username"}}\\n' "$3" "$FAKE_SHA"
+           fi ;;
       75) echo "coldbox: $3 is running; ask again later" >&2 ;;
     esac
     exit "$code" ;;
@@ -197,7 +206,7 @@ class ConfiguredBackend(unittest.TestCase):
         self.assertIn('the coldbox backend has no api subcommand; running in a disposable Coldbox VM instead', output)
         self.assertEqual((receipt['environment']['backend'], receipt['environment']['isolation']), ('coldbox-api', 'coldbox-vm'))
         calls = self.calls_made()
-        self.assertEqual((calls.count('coldbox api submit'), calls.count('coldbox vm up'), calls.count('coldbox vm down')), (1, 2, 2), calls)
+        self.assertEqual((calls.count('coldbox api version'), calls.count('coldbox vm up'), calls.count('coldbox vm down')), (1, 2, 2), calls)
 
     def without_a_repro(self):
         self.write('notes.txt', 'uncommitted, so the repro stops before it picks a backend\n')
@@ -481,22 +490,25 @@ class ColdboxApi(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         shims = Path(folder.name)
         self.calls, self.states = shims / 'calls', shims / 'states'
+        self.evidence = shims / '.cold/coldbox-evidence/cbx-1-abcdef-app.json'
         (shims / 'coldbox').write_text(COLDBOX_API)
         (shims / 'coldbox').chmod(0o755)
         environment = patch.dict(os.environ, PATH=f'{shims}:{os.environ["PATH"]}', SHIM_CALLS=str(self.calls),
                                  FAKE_API_STATES=str(self.states), FAKE_SHA=SHA)
         environment.start()
         self.addCleanup(environment.stop)
-        for name in ('FAKE_RECEIPT_EXIT', 'FAKE_RECEIPT_SHA', 'FAKE_RECEIPT_REPO', 'FAKE_RECEIPT_SCHEMA', 'FAKE_RECEIPT_VERDICT', 'FAKE_RECEIPT_ID', 'FAKE_STATUS_BYTES'):
+        for name in ('FAKE_RECEIPT_EXIT', 'FAKE_RECEIPT_SHA', 'FAKE_RECEIPT_REPO', 'FAKE_RECEIPT_SCHEMA',
+                     'FAKE_RECEIPT_VERDICT', 'FAKE_RECEIPT_ID', 'FAKE_STATUS_BYTES', 'FAKE_STATUS_ID',
+                     'FAKE_API_INTERFACE', 'FAKE_API_BACKEND', 'FAKE_EVIDENCE_SCHEMA', 'FAKE_EVIDENCE_INTERFACE'):
             os.environ.pop(name, None)
         poll = patch.object(verify_backend, 'POLL_SECONDS', 0)
         poll.start()
         self.addCleanup(poll.stop)
 
-    def submit(self, states):
+    def submit(self, states, sha=SHA):
         self.states.write_text(states + '\n')
         with patch('sys.stderr', new_callable=io.StringIO) as stderr:
-            code = verify_backend.submit('me/app', SHA)
+            code = verify_backend.submit('me/app', sha, self.states.parent)
         return code, stderr.getvalue()
 
     def calls_made(self):
@@ -505,19 +517,39 @@ class ColdboxApi(unittest.TestCase):
     def test_a_submission_is_polled_through_queued_and_running_to_its_receipt(self):
         code, progress = self.submit('queued queued running done')
         self.assertEqual(code, 0)
-        self.assertEqual(self.calls_made(), ['coldbox api submit', *['coldbox api status'] * 4, 'coldbox api receipt'])
+        self.assertEqual(self.calls_made(), ['coldbox api version', 'coldbox api submit', *['coldbox api status'] * 4, 'coldbox api evidence'])
         self.assertEqual(progress.splitlines(), ['cbx-1-abcdef-app on the coldbox api is queued',
                                                  'cbx-1-abcdef-app on the coldbox api is running'])
 
     def test_a_failing_receipt_is_a_fail(self):
         os.environ['FAKE_RECEIPT_EXIT'] = '1'
         self.assertEqual(self.submit('running done')[0], 1)
+        self.assertEqual(json.loads(self.evidence.read_text())['receipt']['verdict'], 'fail')
 
     def test_a_failed_submission_is_unavailable_with_its_error(self):
         os.environ['FAKE_RECEIPT_EXIT'] = '125'
+        with self.assertRaisesRegex(verify_backend.ExecutionAborted, 'ended without a receipt'):
+            self.submit('queued failed')
+        self.assertFalse(self.evidence.exists())
+
+    def test_an_incomplete_terminal_receipt_is_stored_without_a_verdict(self):
+        os.environ['FAKE_RECEIPT_EXIT'] = '125'
         with self.assertRaisesRegex(verify_backend.ExecutionAborted,
                                     r'has no pass or fail receipt: exit 125, infra_error: fatal: could not read Username$'):
-            self.submit('queued failed')
+            self.submit('queued done')
+        self.assertEqual(json.loads(self.evidence.read_text())['receipt']['verdict'], 'incomplete')
+
+    def test_a_different_interface_or_backend_is_refused_before_submit(self):
+        for name, value in (('FAKE_API_INTERFACE', 'cold.exec/v1'), ('FAKE_API_BACKEND', 'other')):
+            with self.subTest(name), patch.dict(os.environ, {name: value}), \
+                    self.assertRaisesRegex(verify_backend.Unavailable, 'does not advertise cold.exec/v0'):
+                self.submit('done')
+        self.assertEqual(self.calls_made(), ['coldbox api version'] * 2)
+
+    def test_a_short_sha_is_refused_before_contacting_the_api(self):
+        with self.assertRaisesRegex(verify_backend.Unavailable, 'requires a full lowercase commit SHA'):
+            self.submit('done', sha=SHA[:8])
+        self.assertEqual(self.calls_made(), [])
 
     def test_an_incomplete_receipt_cannot_put_a_line_break_or_control_character_in_the_reason(self):
         receipt = json.dumps({'cause': 'infra_error\n::error::forged', 'error': 'fatal\x1b[2K\r\nnext'})
@@ -537,17 +569,25 @@ class ColdboxApi(unittest.TestCase):
             self.submit('running')
         self.assertLess(time.monotonic() - started, 5)
         calls = self.calls_made()
-        self.assertEqual(calls[0], 'coldbox api submit')
-        self.assertNotIn('coldbox api receipt', calls)
+        self.assertEqual(calls[:2], ['coldbox api version', 'coldbox api submit'])
+        self.assertNotIn('coldbox api evidence', calls)
         self.assertGreater(calls.count('coldbox api status'), 1, calls)
 
     def test_a_receipt_that_does_not_match_the_submission_is_unavailable(self):
         for name, value in (('FAKE_RECEIPT_SHA', 'b' * 40), ('FAKE_RECEIPT_REPO', 'me/other'),
                             ('FAKE_RECEIPT_SCHEMA', 'coldbox.receipt/v2'), ('FAKE_RECEIPT_VERDICT', 'incomplete'),
-                            ('FAKE_RECEIPT_ID', 'cbx-0-000000-older')):
+                            ('FAKE_RECEIPT_ID', 'cbx-0-000000-older'), ('FAKE_EVIDENCE_SCHEMA', 'coldbox.evidence/v2'),
+                            ('FAKE_EVIDENCE_INTERFACE', 'cold.exec/v1')):
             with self.subTest(name), patch.dict(os.environ, {name: value}), \
-                    self.assertRaisesRegex(verify_backend.Unavailable, 'not for cbx-1-abcdef-app of me/app at ' + SHA):
+                    self.assertRaisesRegex(verify_backend.ExecutionAborted, 'invalid evidence for cbx-1-abcdef-app of me/app at ' + SHA):
                 self.submit('done')
+            self.assertFalse(self.evidence.exists())
+
+    def test_a_status_for_another_submission_is_unavailable(self):
+        with patch.dict(os.environ, FAKE_STATUS_ID='cbx-0-000000-older'), \
+                self.assertRaisesRegex(verify_backend.ExecutionAborted, 'status for a different submission'):
+            self.submit('done')
+        self.assertNotIn('coldbox api evidence', self.calls_made())
 
     def test_linux_verify_submits_a_clean_head_and_refuses_a_dirty_checkout(self):
         repo = Path(os.environ['FAKE_API_STATES']).parent / 'repo'
@@ -564,6 +604,13 @@ class ColdboxApi(unittest.TestCase):
         passed = subprocess.run(verify, text=True, capture_output=True, env=env)
         self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
         self.assertIn(f"PASS: coldbox checks on me/app at {env['FAKE_SHA']} through the coldbox api", passed.stdout)
+        record = json.loads((repo / '.cold/coldbox-evidence/cbx-1-abcdef-app.json').read_text())
+        self.assertEqual(record, {
+            'schema': 'coldbox.evidence/v1', 'interface': 'cold.exec/v0',
+            'receipt': {'schema': 'coldbox.receipt/v1', 'id': 'cbx-1-abcdef-app', 'repo': 'me/app',
+                        'sha': env['FAKE_SHA'], 'verdict': 'pass'},
+        })
+        self.assertEqual(subprocess.check_output(['git', '-C', str(repo), 'status', '--porcelain'], env=env), b'')
         (repo / 'notes.txt').write_text('uncommitted\n')
         dirty = subprocess.run(verify, text=True, capture_output=True, env=env)
         self.assertEqual(dirty.returncode, 2, dirty.stdout + dirty.stderr)

@@ -12,6 +12,7 @@
   "else": {"properties": {"checks": {"required": ["flows"]}, "flows": {"$ref": "#/$defs/flows", "required": ["contact"]}}},
   "properties": {
     "schema_version": {"const": 10},
+    "run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
     "claim": {"type": "string"},
     "commit": {"type": ["string", "null"]},
     "tree": {"type": ["string", "null"]},
@@ -118,7 +119,13 @@
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
                 "approved": {"type": "boolean"},
-                "reason": {"type": "string", "minLength": 1}
+                "allowed": {"type": "string", "minLength": 1},
+                "denied": {"type": "string", "minLength": 1},
+                "reason": {"type": "string", "minLength": 1},
+                "base": {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"},
+                "head": {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"},
+                "claim_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "pull_request": {"type": "integer", "minimum": 1}
               }
             }, {"type": "null"}]
           }
@@ -160,7 +167,8 @@
         "criteria": {"$ref": "#/$defs/check"},
         "risk": {"$ref": "#/$defs/check"},
         "flows": {"$ref": "#/$defs/check"},
-        "receipt": {"$ref": "#/$defs/check"}
+        "receipt": {"$ref": "#/$defs/check"},
+        "owner_exception": {"$ref": "#/$defs/check"}
       }
     },
     "repro": {"anyOf": [{"$ref": "#/$defs/repro"}, {"type": "null"}]},
@@ -208,7 +216,8 @@
         "platform": {"type": "string"},
         "backend": {"$ref": "#/$defs/backend"},
         "opt_out_reason": {"type": ["string", "null"]},
-        "error": {"type": "string"}
+        "error": {"type": "string"},
+        "claim_type": {"enum": ["bugfix", "feature", "refactor"]}
       }
     },
     "flows": {

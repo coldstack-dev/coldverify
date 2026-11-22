@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'ci'))
@@ -52,12 +53,13 @@ class Archive(unittest.TestCase):
         verify_history.record(self.repo, self.receipt('PASS', [new], [{'name': 'login', 'kind': 'proof'}]), proved)
         verify_history.record(self.repo, self.receipt('INCOMPLETE', [other]), proved)
         self.assertEqual(written, self.repo / '.git/coldverify/receipts.jsonl')
-        entries, rejected = verify_history.read(written)
+        entries = list(verify_history.records(written))
+        counts, rejected = verify_history.counts_by_strategy(entries)
         self.assertEqual(rejected, 0)
         self.assertEqual(entries[0]['paths'], ['app/login.py', 'docs/login.md', 'tests/test_login.py'])
         self.assertEqual(entries[0]['proofs'], [{'strategy': 'repro', 'name': proof['name']}])
         self.assertEqual((entries[0]['commit'], entries[0]['pull_request']), (self.head, 7))
-        self.assertEqual(verify_history.table(entries), [
+        self.assertEqual(verify_history.table(counts), [
             'change_type\tstrategy\tPASS\tFAIL\tINCOMPLETE',
             'docs+py+tests\tflow+missing-on-base\t1\t0\t0',
             'docs+py+tests\tnone\t0\t0\t1',
@@ -66,7 +68,7 @@ class Archive(unittest.TestCase):
     def test_unreadable_or_foreign_lines_are_counted_not_coerced(self):
         import verify_history
         path = verify_history.record(self.repo, self.receipt('PASS', [{'name': 'a', 'kind': 'proof'}]), proved)
-        good = verify_history.read(path)[0][0]
+        good = next(verify_history.records(path))
         broken = [{**good, 'result': 'MAYBE'}, {**good, 'schema_version': 2}, {**good, 'schema_version': True},
                   {**good, 'proofs': [{'strategy': 'guess', 'name': 'a'}]}, {**good, 'proofs': [{'strategy': 'repro'}]},
                   {key: value for key, value in good.items() if key != 'commit'},
@@ -76,7 +78,9 @@ class Archive(unittest.TestCase):
             stream.write('not json\n' + ''.join(json.dumps(item) + '\n' for item in broken) + '{"schema_version": 1, "res')
         unbound = {**self.receipt('PASS', [{'name': 'b', 'kind': 'proof'}]), 'tree': None, 'pull_request': None}
         verify_history.record(self.repo, unbound, proved)
-        entries, rejected = verify_history.read(path)
+        records = list(verify_history.records(path))
+        entries = [item for item in records if item is not None]
+        _, rejected = verify_history.counts_by_strategy(records)
         self.assertEqual(([item['proofs'][0]['name'] for item in entries], rejected), (['a', 'b'], 12))
         self.assertEqual((entries[1]['tree'], entries[1]['pull_request']), (None, None))
 
@@ -113,6 +117,33 @@ class Archive(unittest.TestCase):
         self.assertEqual(found['commit'], self.head)
         self.assertEqual(out.getvalue(), f'Suggestion: the last PASS for these paths, `{self.head}`, proved it with repro `a`. '
                                          'Run them too; a suggestion never changes the verdict.\n')
+
+    def test_non_file_archive_counts_as_empty(self):
+        import verify_history
+        archive = verify_history.archive_path(self.repo)
+        archive.mkdir(parents=True)
+        output = {}
+        self.assertEqual(verify_history.show(self.repo, output), 0)
+        self.assertEqual(output['data'], {'runs': 0, 'unreadable': 0, 'rows': []})
+
+    def test_retained_records_are_read_one_line_at_a_time(self):
+        import verify_history
+        path = verify_history.record(self.repo, self.receipt('PASS'), proved)
+        verify_history.record(self.repo, self.receipt('FAIL'), proved)
+        with path.open() as stream, mock.patch.object(Path, 'open', return_value=stream):
+            entries = verify_history.records(path)
+            self.assertEqual(next(entries)['result'], 'PASS')
+            self.assertEqual([json.loads(line)['result'] for line in stream if line.strip()], ['FAIL'])
+            entries.close()
+
+    def test_oversized_entry_leaves_existing_history_intact(self):
+        import verify_history
+        path = verify_history.record(self.repo, self.receipt('PASS'), proved)
+        original = path.read_bytes()
+        with mock.patch.object(verify_history, 'ARCHIVE_BYTES', len(original)):
+            with self.assertRaisesRegex(OSError, 'exceeds'):
+                verify_history.record(self.repo, self.receipt('PASS', [{'kind': 'proof', 'name': 'long proof'}]), proved)
+        self.assertEqual(path.read_bytes(), original)
 
     def test_no_suggestion_without_a_shared_path(self):
         import verify_history

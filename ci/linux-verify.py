@@ -267,7 +267,7 @@ def submit(directory, repo):
     if head.returncode or dirty.returncode or dirty.stdout or not re.fullmatch(r'[\w.-]+/[\w.-]+', repo):
         raise RuntimeError('the coldbox-api backend runs only a clean checkout of a committed OWNER/REPO revision')
     sha = head.stdout.strip()
-    code = verify_backend.submit(repo, sha)
+    code = verify_backend.submit(repo, sha, directory)
     record_backend('coldbox-api')
     print(f"{'FAIL' if code else 'PASS'}: coldbox checks on {repo} at {sha} through the coldbox api", flush=True)
     return code
@@ -293,8 +293,11 @@ def verify(directory, generic=False, local=False):
         for name in ['GH_TOKEN', 'GITHUB_TOKEN', 'FLEET_GITHUB_APP', 'ANTHROPIC_API_KEY',
                      'OPENAI_API_KEY', 'XAI_API_KEY', 'GROK_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'CODEX_API_KEY']:
             env.pop(name, None)
-        caller_home = env.get('HOME') if (coldbox_guest() and env.get('GITHUB_ACTIONS') == 'true'
-                                          and env.get('GITHUB_JOB') and env.get('HOME') == '/home/runner') else None
+        caller_home = None
+        if coldbox_guest() and env.get('GITHUB_ACTIONS') == 'true' and env.get('GITHUB_JOB'):
+            runner_home = os.path.expanduser('~runner')
+            if os.path.isabs(runner_home) and env.get('HOME') == runner_home:
+                caller_home = runner_home
         if caller_home:
             for name in list(env):
                 if name.casefold() == 'npm_config_cache':

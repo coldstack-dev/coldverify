@@ -59,6 +59,11 @@ class JUnitResult(unittest.TextTestResult):
         self.case(test)
         super().startTest(test)
 
+    def addDuration(self, test, elapsed):
+        case = self.case(test)
+        case['seconds'] = case.get('seconds', 0) + elapsed
+        super().addDuration(test, elapsed)
+
     def addError(self, test, err):
         self.outcome(test, 'error', self._exc_info_to_string(err, test))
         super().addError(test, err)
@@ -107,6 +112,8 @@ def write(cases, path):
     for identifier, case in cases.items():
         classname, _, name = identifier.rpartition('.')
         element = ET.SubElement(suite, 'testcase', classname=classname, name=name)
+        if 'seconds' in case:
+            element.set('time', str(case['seconds']))
         if case['outcome']:
             ET.SubElement(element, case['outcome'], message=case['message'][:500]).text = case['message']
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -243,7 +243,9 @@ that is guaranteed free of secrets.
    replay records the assertion failure on base (exit 1) and pass on head
    (exit 0) as `unproven` until the runner can independently observe a
    changed line on the pinned revision. Without another qualifying proof,
-   the repro is `INCOMPLETE` with reason `python-coverage-not-runner-observed`.
+   the repro is `INCOMPLETE` with reason `python-coverage-not-runner-observed`
+   (known runner limitation CV-03c). The receipt lists each case’s base and head exits.
+   On repositories where `coldbox verify` is informational, this result leaves the merge decision to the required checks.
    `--compat` keeps the plain 1/0 rule.
    Strict mode selects new or changed test-named `.sh` files with a
    `#!/bin/bash`, `#!/usr/bin/bash`, or `#!/usr/bin/env bash` shebang.
@@ -251,7 +253,14 @@ that is guaranteed free of secrets.
    using the head test on both sides. The repro receipt records both commands
    and exits. Exit 0 means pass and exit 1 is the test failure convention.
    Use exit 2 for setup errors. A missing Bash or a setup exit makes the replay
-   incomplete. A 1/0 replay remains `unproven` pending behavior evidence.
+   incomplete. For a 1/0 replay, a Bash DEBUG hook can report a command hit on
+   a changed production line in the pinned head checkout. The sandbox mounts
+   observed source files read-only. Use an absolute source path if the test
+   changes directories before reaching a changed command. Strict verification
+   treats a reported hit as `unproven` and returns `INCOMPLETE` with
+   `bash-observation-in-process`. CV-03c tracks runner-side observation for
+   qualified proof. The receipt records the reported hit status and omits
+   observed command text, expanded values, stdout, and stderr.
    Go, Rust and JavaScript tests are selected too, one top-level test at a
    time: `go test -run` next to `go.mod`, `cargo test --test` for files directly
    in a crate's `tests/`, and `jest -t` (when `package.json` names jest) or

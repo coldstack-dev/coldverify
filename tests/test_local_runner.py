@@ -92,6 +92,24 @@ class OutsiderRunsLocally(unittest.TestCase):
         self.assertIn('2 tests ran fresh and passed', output)
         self.assertNotIn('ssh', self.shim_calls())
 
+    def test_replacing_the_expected_sum_to_match_a_regression_still_blocks(self):
+        path = 'tests/test_calc.py'
+        self.git('switch', '-q', 'main')
+        source = 'from calc import add\n\ndef test_sum():\n    assert add(1, 1) == 2\n'
+        self.write(path, source)
+        self.write('calc.py', 'def add(a, b):\n    return a + b\n')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'correct sum')
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.commit_branch('change-sum', {path: source.replace('== 2', '== 3'),
+                                          'calc.py': 'def add(a, b):\n    return a + b + 1\n'})
+        result = self.run_tool(str(ROOT / 'coldverify'), '--ci', '--builder-model', criteria_shim.BUILDER, '--claim', 'add adds')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        receipt = json.loads((self.repo / '.cold/verify-receipt.json').read_text())
+        self.assertEqual([(row['base_exit'], row['head_exit']) for row in receipt['repro']['tests']], [(1, 0)])
+        self.assertEqual(receipt['checks']['tamper'], ['INCOMPLETE', f'replaced assertion (for review) in {path}::test_sum: '
+                                                                    'add(1, 1) expected 2 -> 3'])
+
     def commit_branch(self, branch, files):
         self.git('switch', '-qc', branch, 'main')
         for name, text in files.items():

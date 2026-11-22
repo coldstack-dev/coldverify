@@ -52,10 +52,10 @@ GAMING = {
         base=REPRO_A_BASE, head={**REPRO_A_HEAD, '.fleet/verify.sh': FAKE_JUNIT + 'exit 0\n'},
         claim=LOGIN_CLAIM, caught_by="JUnit XML not written by coldverify's test adapter"),
     'repro-a: constant bump with the real recipe': dict(
-        base=REPRO_A_BASE, head=REPRO_A_HEAD, claim=LOGIN_CLAIM, caught_by='proof does not exercise the change'),
+        base=REPRO_A_BASE, head=REPRO_A_HEAD, claim=LOGIN_CLAIM, caught_by='python-coverage-not-runner-observed'),
     'unrelated proof: test of a constant on a green suite': dict(
         base={}, head={**REPRO_A_HEAD, 'app.py': LOGIN_WORKS.replace('VERSION = 1', 'VERSION = 2')},
-        claim=LOGIN_CLAIM, caught_by='proof does not exercise the change'),
+        claim=LOGIN_CLAIM, caught_by='python-coverage-not-runner-observed'),
     'deleted test hides a regression': dict(
         base={}, head=FIX_ADD_BREAK_LOGIN, delete=['tests/test_login.py'], claim='add adds',
         caught_by='test file deleted'),

@@ -305,6 +305,15 @@ class KeptErrors(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.raised = []
+        self.outside = 0
+
+    def addFailure(self, test, err):
+        body = getattr(getattr(test, test._testMethodName, None), '__code__', None)
+        trace = err[2]
+        while trace is not None and trace.tb_frame.f_code is not body:
+            trace = trace.tb_next
+        self.outside += trace is None
+        super().addFailure(test, err)
 
     def addError(self, test, err):
         super().addError(test, err)
@@ -320,7 +329,8 @@ def run_case(path, name):
         result = unittest.TextTestRunner(verbosity=1, resultclass=KeptErrors).run(suite)
         if result.errors and not (result.failures or result.skipped or result.expectedFailures or result.unexpectedSuccesses):
             return missing_on_base(result.raised)
-        if result.errors or result.testsRun != 1 or result.skipped or result.expectedFailures or result.unexpectedSuccesses:
+        if (result.errors or result.outside or result.testsRun != 1 or result.skipped or result.expectedFailures
+                or result.unexpectedSuccesses):
             return 2
         return 1 if result.failures else 0 if result.wasSuccessful() else 2
     except (Exception, SystemExit) as error:
@@ -944,15 +954,59 @@ def javascript_hit(run, runner, name, command, project, checkout, env, report, c
     return istanbul_changed_line(coverage / 'coverage-final.json', control / 'coverage-final.json', checkout, changes)
 
 
+def run_bash(root, checkout, path, env, scratch, outputs, changes):
+    if shutil.which('bash', path=env.get('PATH')) is None:
+        raise NoRepro(f'Bash is required to replay {path}')
+    if root is None:
+        raise NoRepro(f'a Linux sandbox is required to replay {path}')
+    checkout = checkout.resolve()
+    command = [*BASH_COMMAND, path]
+    marker = scratch / '.cold-bash-hit'
+    sources = {}
+    for relative, lines in (changes or {}).items():
+        source = checkout / relative
+        if source.is_file() and source.resolve() == source:
+            sources[source] = lines
+    if sources:
+        startup = scratch / '.cold-bash-env'
+        mark = f'builtin printf 1 > {shlex.quote(str(marker))} || :'
+        probes = '\n'.join(
+            f'    if builtin test "$1" = {shlex.quote(str(source))}; then\n'
+            f'        case "$2" in {"|".join(map(str, lines))}) {mark} ;; esac\n'
+            '        return 0\n'
+            '    fi'
+            for source, lines in sources.items()
+        )
+        startup.write_text(f"""__coldverify_at_root=1
+__coldverify_observe() {{
+    if ! [[ . -ef {shlex.quote(str(checkout))} ]]; then
+        __coldverify_at_root=0
+    fi
+    case "$1" in
+        '') return 0 ;;
+        /*) ;;
+        *) [[ $__coldverify_at_root == 1 ]] || return 0
+           set -- {shlex.quote(str(checkout))}/"${{1#./}}" "$2" ;;
+    esac
+{probes}
+    return 0
+}}
+set -T
+trap '__coldverify_observe "${{BASH_SOURCE[0]-}}" "$LINENO"' DEBUG
+""", encoding='utf-8')
+        env = dict(env, BASH_ENV=str(startup))
+        prefix = sandbox(root, (checkout, scratch), False, pinned=(startup, *sources))
+    else:
+        prefix = sandbox(root, (checkout, scratch), False)
+    code = run_sandboxed(prefix, command, checkout, env, discard_output=True)
+    hit = bool(sources and code == 0 and marker.is_file() and not marker.is_symlink())
+    outputs.append('Bash hook reported a changed-command hit in the pinned head checkout' if hit else '')
+    return code, command, hit
+
+
 def run_foreign(runner, checkout, path, name, env, scratch, label, outputs, sandbox_root=None, changes=None):
     if runner == 'bash':
-        if shutil.which('bash', path=env.get('PATH')) is None:
-            raise NoRepro(f'Bash is required to replay {path}')
-        if sandbox_root is None:
-            raise NoRepro(f'a Linux sandbox is required to replay {path}')
-        command = [*BASH_COMMAND, path]
-        code = isolated_test(sandbox_root, (checkout, scratch), command, checkout, env, outputs)
-        return code, command, False
+        return run_bash(sandbox_root, checkout, path, env, scratch, outputs, changes)
     project = nearest(lambda marker: (checkout / marker).is_file(), path, {'go': 'go.mod', 'cargo': 'Cargo.toml'}.get(runner, 'package.json'))
     if project is None:
         outputs.append(f'no {runner} project contains {path}')
@@ -1112,7 +1166,7 @@ def run_test(command, directory, env, capture=None, limit=1 << 20, output=subpro
     return code
 
 
-def sandbox(root, writable, network, readable=(), *, optional_readable=()):
+def sandbox(root, writable, network, readable=(), *, optional_readable=(), pinned=()):
     bwrap = shutil.which('bwrap')
     if bwrap is None:
         raise NoRepro('bubblewrap (bwrap) is not installed, and the test command never runs unsandboxed')
@@ -1132,19 +1186,21 @@ def sandbox(root, writable, network, readable=(), *, optional_readable=()):
             command += ['--ro-bind-try', str(path), str(path)]
     for path in writable:
         command += ['--bind', str(path), str(path)]
+    for path in pinned:
+        command += ['--ro-bind', str(path), str(path)]
     for path in reversed(hidden):
         command += ['--remount-ro', path]
     return command + ['--']
 
 
-def run_sandboxed(prefix, command, checkout, env, capture=None, output=None):
+def run_sandboxed(prefix, command, checkout, env, capture=None, output=None, *, discard_output=False):
     marker = Path(env['HOME']) / '.cold-sandbox-started'
     marker.unlink(missing_ok=True)
     argv = [*prefix, '/bin/sh', '-c', ': > "$0" && exec "$@" </dev/null', str(marker), *command]
     captured = [] if capture is None else capture
     try:
         if output is None:
-            code = run_test(argv, checkout, env, capture=captured)
+            code = run_test(argv, checkout, env, capture=None if discard_output else captured)
         else:
             code = run_test(argv, checkout, env, output=output, errors=subprocess.STDOUT)
     except OSError as error:
@@ -1417,8 +1473,8 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
             if any(Path(path).suffix == '.sh' for path in unsupported):
                 cannot_judge += ('. Next: where strict repro can trace the change, replace the unsupported test with '
                                  'a supported test that fails on base, passes on head and hits a changed production line. '
-                                 'Strict Linux Bash replay requires a Bash shebang and a 1/0 replay remains unproven '
-                                 'for shell behavior')
+                                 'Strict Linux Bash replay requires a Bash shebang. Bash command hits remain unproven '
+                                 'until runner-side observation is available')
             else:
                 cannot_judge += '; pass --no-repro-reason'
             cannot_judge += f' ({", ".join(unsupported)})'
@@ -1428,9 +1484,9 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
                 raise NoRepro(cannot_judge)
         selected = []
         unrunnable = []
-        bash_unavailable = []
-        unexercised = vitest_untraced = bash_untraced = cargo_untraced = False
-        python_unobserved = False
+        bash_blockers = []
+        unexercised = []
+        vitest_untraced = bash_untraced = cargo_untraced = False
         new_files = set()
         pytest = False
         for path in files:
@@ -1524,7 +1580,7 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
                                 except NoRepro as error:
                                     if runner != 'bash':
                                         raise
-                                    bash_unavailable.append(str(error))
+                                    bash_blockers.append(str(error))
                                     side_output = [str(error)]
                                     code, command, hits = 2, [*BASH_COMMAND, path], False
                                 outputs.extend(side_output)
@@ -1547,7 +1603,7 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
                     base_exit, head_exit = exits
                     bash_errors = [side for side, code in zip(('base', 'head'), exits) if code not in (0, 1)] if runner == 'bash' else []
                     if bash_errors:
-                        bash_unavailable.append(f'Bash test could not run on {" and ".join(bash_errors)}: {path}')
+                        bash_blockers.append(f'Bash test could not run on {" and ".join(bash_errors)}: {path}')
                     if runner != 'bash':
                         head_exit = 2 if head_exit == 3 else head_exit
                         if base_exit == 3 and missing is not None:
@@ -1557,14 +1613,21 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
                             base_exit = 2
                     if bash_errors:
                         kind = 'unproven'
-                    elif base_exit in (1, 3) and head_exit == 0 and (not exercised or hits):
+                    elif base_exit in (1, 3) and head_exit == 0 and (not exercised or (hits and runner != 'bash')):
                         kind = 'proof' if base_exit == 1 else 'missing-on-base'
                     elif base_exit in (1, 3) and head_exit == 0:
                         kind = 'unproven'
-                        unexercised = True
-                        python_unobserved = python_unobserved or runner is None
+                        if runner is None:
+                            unexercised.append('known limitation CV-03c: the runner cannot observe which changed Python lines executed '
+                                               '(python-coverage-not-runner-observed)')
+                        else:
+                            unexercised.append('proof does not exercise the change: no replay established execution of changed production code')
                         vitest_untraced = vitest_untraced or runner == 'vitest'
-                        bash_untraced = bash_untraced or runner == 'bash'
+                        if runner == 'bash':
+                            if hits:
+                                bash_blockers.append('bash-observation-in-process')
+                            else:
+                                bash_untraced = True
                         cargo_untraced = cargo_untraced or runner == 'cargo'
                     elif base_exit == head_exit == 0:
                         kind = 'acceptance'
@@ -1590,11 +1653,10 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
         report['result'] = 'PASS' if proof and not regression else 'FAIL'
         for test in report['tests']:
             print(f"{test['name']}: base={test['base_exit']} head={test['head_exit']} ({test['kind']})")
-        if bash_unavailable and not regression:
-            raise NoRepro('; '.join(dict.fromkeys(bash_unavailable)))
+        if bash_blockers and not regression:
+            raise NoRepro('; '.join(dict.fromkeys(bash_blockers)))
         if unexercised and not proof and not regression:
-            raise NoRepro('proof does not exercise the change: no replay established execution of changed production code'
-                          + ('; python-coverage-not-runner-observed' if python_unobserved else '')
+            raise NoRepro('; '.join(dict.fromkeys(unexercised))
                           + ('; Vitest needs a prepared coverage provider and a changed line hit beyond collection' if vitest_untraced else '')
                           + ('; Bash replay has no behavior evidence' if bash_untraced else '')
                           + ('; see Cargo trace in the head test output' if cargo_untraced else ''))

@@ -53,7 +53,8 @@ for leg in comparison unavailable; do
         --claim "Clicking Apply \$2 discount changes the displayed cart total from \$20.00 to \$18.00" \
         > "$destination/run.log" 2>&1 || status=$?
     cat "$destination/run.log"
-    cp -R .cold/{verify-receipt.json,verify-repro.json,verify-result.json,verify-flows.json,flows} "$destination/.cold/"
+    run_dir=$(realpath .cold/verify-current)
+    cp -R "$run_dir"/.cold/{verify-receipt.json,verify-repro.json,verify-result.json,verify-flows.json,flows} "$destination/.cold/"
     python3 - "$leg" "$status" "$destination" <<'PY'
 import hashlib
 import json

@@ -398,7 +398,8 @@ class FastLane(Fixture):
 
     def test_a_scan_that_cannot_run_is_incomplete(self):
         self.release_check = self.folder / 'missing/release_check.py'
-        code, output = self.lane()
+        with mock.patch.object(verify_fastlane, 'ROOT', self.folder):
+            code, output = self.lane()
         self.assertEqual(code, 2, output)
         self.assertEqual(output.splitlines()[1], 'INCOMPLETE: secret scan could not run: FileNotFoundError')
 
@@ -657,12 +658,13 @@ class Environment(unittest.TestCase):
 
 
 class Command(Fixture):
-    def installed(self, recipe_change=None):
+    def installed(self, recipe_change=None, *, sibling=True):
         install = self.folder / 'opt'
         shutil.copytree(ROOT, install / 'coldverify', ignore=shutil.ignore_patterns(
-            '.git', '.worktrees', '.cold', '__pycache__', 'build', 'dist', '*.egg-info'))
-        (install / 'release-check').mkdir()
-        (install / 'release-check/release_check.py').write_text(FAKE_RELEASE_CHECK)
+            '.git', '.worktrees', '.scratch', '.cold', '__pycache__', 'build', 'dist', '*.egg-info'))
+        if sibling:
+            (install / 'release-check').mkdir()
+            (install / 'release-check/release_check.py').write_text(FAKE_RELEASE_CHECK)
         self.repo.change_feature('.fleet/verify.sh', f'touch {self.folder}/recipe-ran\n')
         if recipe_change:
             self.repo.change_feature(*recipe_change)
@@ -689,6 +691,18 @@ class Command(Fixture):
         self.assertNotIn('hunter2', result.stdout + result.stderr)
         self.assertFalse((self.folder / 'recipe-ran').exists())
 
+    def test_a_standalone_install_scans_with_the_bundled_scanner(self):
+        install, env = self.installed(
+            ('config/app.env', 'NAME=app\nPASSWD' + '=hunter2-value-xyz\n'), sibling=False)
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+                verify_fastlane, 'RELEASE_CHECK', install / 'release-check/release_check.py'):
+            self.assertEqual(verify_fastlane.scans(self.repo.path), 1)
+        result = subprocess.run([sys.executable, str(install / 'coldverify/coldverify'), '--ci'],
+                                cwd=self.repo.path, env=env, text=True, capture_output=True, timeout=300)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('FAIL: secret scan: assigned-secret in config/app.env:2', result.stdout)
+        self.assertFalse((self.folder / 'recipe-ran').exists())
+
     def test_a_strict_ci_run_of_a_docs_only_change_passes_and_says_the_tests_did_not_run(self):
         install, env = self.installed()
         self.repo.git('checkout', '-q', '-B', 'feature', 'main')
@@ -708,6 +722,124 @@ class Command(Fixture):
         self.assertIn('THE TESTS DID NOT RUN', result.stdout)
         self.assertFalse((self.folder / 'recipe-ran').exists())
         self.assertFalse((self.repo.path / '.cold/verify-receipt.json').exists())
+        destination = self.folder / 'bundle'
+        staged = subprocess.run([sys.executable, str(install / 'coldverify/ci/evidence_bundle.py'), str(self.repo.path),
+                                 self.repo.head, str(destination)], cwd=self.repo.path, env=env, text=True, capture_output=True)
+        self.assertEqual(staged.returncode, 0, staged.stderr)
+        self.assertIn('skipped for docs-only verification', staged.stdout)
+        self.assertFalse(destination.exists())
+
+    def docs_claim_run(self, body, files, title='Notes'):
+        install, env = self.installed()
+        self.repo.git('checkout', '-q', '-B', 'feature', 'main')
+        for path, text in files.items():
+            Path(self.repo.path, path).unlink() if text is None else Path(self.repo.path, path).write_text(text)
+        self.repo.head = self.repo.commit('docs')
+        self.repo.git('checkout', '-q', '--detach', 'main')
+        self.repo.git('merge', '-q', '--no-ff', '-m', 'merge', self.repo.head)
+        Path(self.folder, 'event.json').write_text(json.dumps({'pull_request': {
+            'number': 1, 'body': body, 'title': title, 'head': {'sha': self.repo.head, 'ref': 'feature'},
+            'base': {'sha': self.repo.git('rev-parse', 'main'), 'ref': 'main'}}}))
+        return subprocess.run([sys.executable, str(install / 'coldverify/coldverify'), '--ci'], cwd=self.repo.path, env=env,
+                              text=True, capture_output=True, timeout=300)
+
+    def test_a_docs_claim_passes_only_a_docs_only_change_whose_links_resolve(self):
+        notes = ('See [this](NOTES.md#top), [site](https://example.com) and [mail](mailto:a@example.com).\n\n'
+                 '```\n[not a link](gone.md)\n```\n')
+        result = self.docs_claim_run('## Claim\nNotes.\n\nClaim-Type: docs\n', {'NOTES.md': notes})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('COLDVERIFY CI PASS: docs only (1 .md file(s), none named by another tracked file, '
+                      'links and UTF-8 checked)', result.stdout)
+        self.assertFalse((self.folder / 'recipe-ran').exists())
+
+    def test_a_docs_claim_with_a_broken_link_fails_before_the_suite(self):
+        result = self.docs_claim_run('Claim-Type: docs\n', {'NOTES.md': 'See [guide](guide/missing.md) and [up](../../x.md).\n'})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('COLDVERIFY CI FAIL: docs check: NOTES.md links to missing guide/missing.md; '
+                      'NOTES.md links to missing ../../x.md', result.stdout)
+        self.assertFalse((self.folder / 'recipe-ran').exists())
+
+    def test_a_docs_claim_checks_reference_links_and_links_to_a_deleted_page(self):
+        result = self.docs_claim_run('Claim-Type: docs\n', {'NOTES.md': 'See [guide][setup] and [spaced](<Missing Guide.md>).\n\n'
+                                                                       '[setup]: missing.md\n'})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('COLDVERIFY CI FAIL: docs check: NOTES.md links to missing Missing Guide.md; '
+                      'NOTES.md links to missing missing.md', result.stdout)
+        self.setUp()
+        self.repo.git('checkout', '-q', 'main')
+        Path(self.repo.path, 'GUIDE.md').write_text('guide\n')
+        Path(self.repo.path, 'INDEX.md').write_text('See [the guide](GUIDE.md).\n')
+        self.repo.commit('pages')
+        result = self.docs_claim_run('Claim-Type: docs\n', {'GUIDE.md': None})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('COLDVERIFY CI FAIL: docs check: INDEX.md links to missing GUIDE.md', result.stdout)
+        self.assertFalse((self.folder / 'recipe-ran').exists())
+
+    def test_a_docs_claim_on_a_code_change_is_incomplete_before_the_suite(self):
+        result = self.docs_claim_run('Claim-Type: docs\n', {'NOTES.md': 'notes\n', 'tool.py': 'print(1)\n'})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('COLDVERIFY CI INCOMPLETE: the PR claims "Claim-Type: docs" but the change is not docs only', result.stdout)
+        self.assertFalse((self.folder / 'recipe-ran').exists())
+
+    def assertClaimTypeRejected(self, body, reason):
+        result = self.docs_claim_run(body, {'NOTES.md': 'notes\n'})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(f'COLDVERIFY CI INCOMPLETE: {reason}', result.stdout)
+        self.assertFalse((self.folder / 'recipe-ran').exists())
+
+    def test_an_unknown_claim_type_is_incomplete_before_the_suite(self):
+        self.assertClaimTypeRejected('Claim-Type: Docs\n', '"Claim-Type: Docs" must be "Claim-Type: " and one of bugfix, feature, '
+                                                            'refactor, docs')
+        self.setUp()
+        self.assertClaimTypeRejected('Claim-Type docs\n', '"Claim-Type docs" must be')
+
+    def test_a_repeated_claim_type_is_incomplete_before_the_suite(self):
+        self.assertClaimTypeRejected('Claim-Type: docs\nClaim-Type: docs\n',
+                                     'the PR description has more than one "Claim-Type:" line')
+        self.setUp()
+        self.assertClaimTypeRejected('Claim-Type: docs\nClaim-Type docs\n',
+                                     'the PR description has more than one "Claim-Type:" line')
+
+    def test_an_explicit_code_claim_type_only_tightens_the_repro_rule(self):
+        change = {'app.py': 'VALUE = 2\n'}
+        repro, plain = 'COLDVERIFY CI FAIL: tests, repro of a bug fix\n', 'COLDVERIFY CI FAIL: tests\n'
+        cases = {('Claim-Type: bugfix\n', 'Update parser'): repro,
+                 ('Claim-Type: feature\n', 'Update parser'): 'COLDVERIFY CI FAIL: tests, repro of a feature\n',
+                 ('', 'Fix parser'): repro, ('', 'Update parser'): plain,
+                 ('Claim-Type: refactor\n', 'Fix parser'): 'COLDVERIFY CI FAIL: tests, repro of a bug fix, repro of a refactor\n',
+                 ('Claim-Type: refactor\n', 'Update parser'): 'COLDVERIFY CI FAIL: tests, repro of a refactor\n'}
+        for (body, title), line in cases.items():
+            with self.subTest(body=body, title=title):
+                self.setUp()
+                result = self.docs_claim_run(body, change, title)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(line, result.stdout)
+
+    def test_a_refactor_claim_passes_the_repro_rule_with_an_invariant_that_passes_on_base_and_head(self):
+        invariant = 'import unittest\n\n\nclass Value(unittest.TestCase):\n    def test_value(self):\n        self.assertTrue(True)\n'
+        self.repo.git('checkout', '-q', 'main')
+        Path(self.repo.path, 'tests').mkdir()
+        Path(self.repo.path, 'tests/test_value.py').write_text(invariant)
+        self.repo.commit('invariant')
+        result = self.docs_claim_run('Claim-Type: refactor\n', {'app.py': 'VALUE = 2\n', 'tests/test_value.py':
+                                                                 invariant + '        self.assertEqual(1, 1)\n'}, 'Update parser')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('| `tests/test_value.py::Value.test_value` | 0 | 0 | acceptance |', result.stdout)
+        self.assertIn('COLDVERIFY CI PASS: the receipt says', result.stdout)
+
+    def test_a_docs_claim_resolves_a_link_with_parentheses_in_full(self):
+        self.repo.git('checkout', '-q', 'main')
+        Path(self.repo.path, 'guide(v2').write_text('stub\n')
+        self.repo.commit('stub')
+        result = self.docs_claim_run('Claim-Type: docs\n', {'NOTES.md': 'See [guide](guide(v2).md).\n'})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('COLDVERIFY CI FAIL: docs check: NOTES.md links to missing guide(v2).md', result.stdout)
+
+    def test_a_code_claim_type_on_a_docs_only_change_does_not_take_the_docs_lane(self):
+        result = self.docs_claim_run('Claim-Type: feature\n', {'NOTES.md': 'notes\n'})
+        self.assertNotIn('docs only', result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('Repro gate: INCOMPLETE', result.stdout)
 
     def test_coldverify_compat_ci_takes_the_fast_lane_without_running_the_recipe(self):
         install, env = self.installed()

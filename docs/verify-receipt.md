@@ -44,9 +44,16 @@ already posted to the PR.
 
 ## Trusted receipt and merge gate
 
+For a high-risk PR, `--require-receipt` recomputes risk from the protected
+Git inputs and checks the host decision inside the full Coldbox App receipt.
+Coldbox must assemble the App receipt with risk and sign-off from
+`attested_criteria` on the trusted host for the same repository and PR.
+The publisher must discard any guest-supplied risk or sign-off fields.
+
 A PR comment can be written by anyone with write access, so it proves nothing
 on its own. With `--publish-check`, a strict run inside a GitHub Actions job
-also publishes the receipt as a check run named `coldverify receipt`:
+also publishes the receipt as workflow evidence in a check run named
+`coldverify receipt`:
 
 - on the PR head commit (the event's `pull_request.head.sha`), or on `HEAD`
   for other events;
@@ -75,9 +82,12 @@ current change. It looks up check runs on the current PR head and check runs
 the PR body attaches with a `Coldverify-Receipt: <check run URL or id>` line.
 To count, the check run and its receipt must meet all of these conditions.
 
-- GitHub Actions published the `coldverify receipt` check run on the current
+- The Coldbox App published the `coldverify receipt` check run on the current
   PR head, completed it with conclusion `success`, and set its
   `external_id` to the Git tree of the checkout.
+- The check's JSON contains a `checks.criteria` pair of `PASS` and a reason.
+  The Coldbox publisher must populate this pair from trusted host evaluation
+  of the exact inputs recorded in the receipt.
 - The checkout is the PR head or, in a pull request job, a merge commit
   whose parents are the current PR base and head, in that order.
 - The receipt's `commit` and `tree` name the checkout. Its passing suite
@@ -89,24 +99,184 @@ To count, the check run and its receipt must meet all of these conditions.
   those values and the current base and head from GitHub when it checks
   the receipt.
 
-Before opening a PR, run `coldverify --require-receipt --claim 'Your claim'`
+For a normal-risk change, run `coldverify --require-receipt --claim 'Your claim'` before opening a PR
 with the checked-out head and the repro's default base, the merge base with
 `origin/main`. You can attach that check run to the PR once it exists.
 Put the attachment under a separate heading so the text of the claim stays
 the same. The receipt then needs to match the inputs of the PR. An amend
 invalidates a receipt even if it produces the same Git tree.
+High-risk changes need an open PR and protected sign-off from the trusted host.
 
-Exit 0 means `PASS`. Exit 1 means `FAIL` and gives a reason for each
-rejected check run. Older receipts missing the suite tree need a fresh run.
-Exit 2 means `INCOMPLETE`, for example when GitHub cannot supply the PR
+Exit 0 means `PASS`. Exit 1 means `FAIL`, for example when the check comes
+from another App or matching trusted evidence reports FAIL.
+Older receipts missing the suite tree need a fresh run.
+Exit 2 means `INCOMPLETE` when the trusted check lacks a criteria PASS,
+its inputs differ from the current change, or GitHub cannot supply the PR
 details or check runs.
 
-Limit: the trusted source is the GitHub Actions app, not one workflow. Any
-Actions job in the repository with `checks: write`, including a workflow a
-PR adds or edits, can publish a `coldverify receipt`. Workflow changes need
-review like any other code until the receipt is published by a dedicated
-GitHub App whose key PR workflows and the code under test can't reach
-(issue #79).
+### PR body receipt block
+
+An explicit-mode run (`--base`, `--head`, `--test-command`) prints one line,
+`PR body block: <block>`, and writes the block to `.cold/pr-body-block.md`:
+
+```
+<!-- coldverify-receipt head=<head SHA> tree=<tree of head> claim_sha256=<sha256 of the claim> -->
+```
+
+It is written for every verdict, so check the exit code: 0 `PASS`,
+1 `FAIL`, 2 `INCOMPLETE`. Put the block under its own heading after
+`## Claim`, never inside it, so the claim text stays the same.
+`claim_sha256` is the SHA-256 of the claim with CRLF line endings turned
+into LF and surrounding whitespace stripped.
+
+When the PR body has a block, `--require-receipt` checks it first. If the
+block's head is not the current PR head, its tree is not that head's tree,
+its claim digest does not match the `## Claim` section, the body holds
+more than one distinct block, or a `<!-- coldverify-receipt` marker does
+not parse, the check is stale: `INCOMPLETE`, exit 2, even when a PASS
+receipt exists. With no PR for the branch, it checks the body of each PR
+a trusted published receipt names, and a problem there turns only a PASS
+from that receipt into `INCOMPLETE`. If it cannot read the PR body that a
+PASS depends on, or the checkout moves during the check, the result is
+`INCOMPLETE`. A push after filing therefore turns the
+check stale until a new run's block replaces the old one. A body with no
+block gets the receipt check alone.
+
+Coldverify matches the numeric App ID that GitHub supplies for each check run.
+The workflow receipt and the existing `coldbox verify` job check provide
+scoped evidence. Full receipt publication with the Coldbox App remains a
+host integration step. Keep its key on the host.
+
+The Coldbox host can call `ci/verify_receipt.py`'s `attested_criteria` with a
+trusted Git repository and the job's repository name, PR number, claim, base
+and head SHAs. Supply `observed_tests` from the host's replay observations for
+those revisions. Each row has `name`, `kind`, `base_exit` and `head_exit`.
+Use `None` if host observations are unavailable. The function uses T3's
+builder identity and runs the same independent verifier as
+`--criteria-check`. It returns `checks.criteria`, `acceptance_criteria`,
+`criteria_verifier`, and `risk`. A high or unknown risk tier adds
+`checks.risk` when the function can evaluate the pinned Git inputs.
+
+The publisher must bind those fields to the same PR inputs and assemble the
+rest of the receipt from its own observations. Guest receipt JSON and PR
+receipt comments cannot supply any part of that attestation.
+
+`coldverify --host-receipt PR BASE HEAD` does that assembly on the trusted
+host. Run it with `GITHUB_REPOSITORY` set, in a clean checkout of `HEAD`. CI
+and Coldbox guests are refused with exit 3. The Coldbox CI host reaches it over
+SSH through `ops/host-receipt-ssh.sh`, a forced command that accepts only
+`host-receipt OWNER/REPO PR BASE HEAD manifest|receipt`. It rejects anything
+else with exit 64.
+
+The stdin host receipts are trusted because of who can send them, not because
+they are signed. Only one key reaches the wrapper. Its `authorized_keys` line
+pins the forced command and limits it with `from=` to the Coldbox CI hosts,
+which already hold the Coldbox App key and could post any check run
+themselves. Anyone who can forge the receipts can therefore already forge the
+check, so stdin adds no new way in. The checks below catch receipts that
+belong to a different run, manifest or revision; they do not authenticate.
+
+1. With `--manifest`, it prints the paired suite manifest for
+   `coldbox run --trusted-suite`. The manifest comes from the PR's live
+   `## Claim`: each inline-code `<path>.py::<Class>.<test>` becomes a proof row
+   that runs the guest's own `verify_repro.py --case <path> <Class>.<test>`
+   on the head's copy of that file. The first row for a file carries it and
+   writes it into the VM's checkout; Coldbox runs the rows in order in that
+   checkout, and every row checks the file's SHA-256 first. So base runs the
+   head's test against base code, by exact file path: exit 1 is a failed
+   assertion in the test method itself (one in `setUp` is 2), 3 a name that base lacks, 2 any other error, including a file
+   that cannot be written or does not match. A manifest over 65,535 bytes, the
+   Coldbox caller's limit, is INCOMPLETE instead. Each named file adds one suite row,
+   `python3 -m unittest discover -s <dir> -p <file> -t <top>`, where `<top>`
+   is the folder above the file's package, so relative imports work. A suite row that finds no
+   tests exits 5 (Python 3.12 and newer, which guests run for coldverify), so
+   it never reads as a pass. Coldbox writes the
+   printed bytes unchanged, so `suite_sha256` binds the observation to them.
+2. Without it, it reads `{"base": <host receipt>, "head": <host receipt>}` on
+   stdin. Both receipts must record destroyed VMs that ran that manifest at the
+   PR's current base and head, and the head receipt must name the base receipt.
+   The receipts must list the same tests, each base exit must match, and each
+   side's result, exit and test count must match its rows. Without a
+   `Claim-Type:` line, or with `Claim-Type: bugfix`, only proof rows that
+   exit 1 on base and 0 on head count, and they go to `attested_criteria`. A
+   base exit 3 is not proof then, because the plain case cannot see which name
+   was missing or whether the change added it. Every suite row must
+   exit 0 on head. The procedure step names carry the two VM ids, and
+   `fingerprint.recipe` is the manifest's SHA-256. A receipt too large for the
+   check run text drops its claim, procedure, criteria, risk, repro and run,
+   cuts each check reason to 1,000 characters of JSON and adds an INCOMPLETE
+   `checks.receipt`. For high risk, name separate allowed and denied
+   proof tests in the claim. The independent verifier reads their assertions and
+   identifies which observed test covers each outcome for the behavior under review.
+   The host and `--require-receipt` require both identifiers for PASS. Every host
+   receipt matches the schema; when the inputs do not bind, `checks.repro`
+   says why and the other checks say `not run`. `run.tests_ran` counts the
+   proof tests; Coldbox counts suite modules, not their tests.
+
+The PR description may carry one `Claim-Type:` line: `bugfix`, `feature`,
+`refactor` or `docs`, exactly and in lowercase. A second line or any other
+value, or a `Claim-Type` line without the colon, makes the receipt INCOMPLETE
+before any VM runs. A typed manifest that is too large with its `claim`
+binding is INCOMPLETE; only an untyped one drops the binding to fit. An explicit type is
+bound into the manifest's `claim` as `type` and recorded as
+`repro.claim_type`, and `--require-receipt` rejects a receipt whose type
+(none counts as `bugfix`) differs from the PR's current line.
+
+- `feature`: each Python proof row runs the case with the list of names the change
+  adds outside test files (from the merge base of base and head, as the
+  strict repro computes them). On base, an exit 3 stays 3 only when every
+  missing name is one of those; any other missing name, a missing report or
+  another error is 2. A Python feature proof passes only with base exit 3 and head exit 0,
+  recorded as `missing-on-base`; anything else on base, a plain failure
+  included, is INCOMPLETE and recorded as `unproven`. The guest test process
+  writes the missing-name report, so its link from failure to absence has the
+  same trust as a bugfix proof's base failure; the host computes the added
+  names, and head acceptance and attested criteria are still required.
+- `refactor`: the named tests are invariants. Each must exit 0 on base and on
+  head, and is recorded as `acceptance`; those rows go to
+  `attested_criteria`. A base exit other than 0 is INCOMPLETE, and a head exit
+  1 is FAIL (`regression`). Every suite row must still exit 0 on head.
+- `docs`: there is no code proof for the host, so the receipt is INCOMPLETE
+  and says so. The strict merge gate checks a docs claim instead (see
+  [the fast lane](fast-lane.md#docs-only-strict-merge-gate)).
+
+A host claim can also name an executable under `.fleet/flows/`. Put one
+`Flow:` line per flow in `## Claim`. The two JSON strings specify its
+expected stdout on base and head. For example, a feature that adds a
+`count` command might claim:
+
+```text
+Flow: .fleet/flows/count ["unknown command","rows=12"]
+```
+
+The host pins the head flow's bytes in both VMs. For bug fixes and features,
+the base flow must exit 1 and print the first string. The head flow must exit
+0 and print the second, distinct string. For a refactor, use the same
+measurement twice, for example `["rows=12","rows=12"]`; both runs must exit
+0. The guest compares stdout exactly, allowing one trailing newline. Missing
+or unrecognized output is INCOMPLETE. A matched pair appears in the receipt
+under `repro.tests` with both outputs and exits. The independent criteria
+verifier reads the flow to decide whether it measures the claimed behaviour.
+A claim with only flows uses the executable `.fleet/verify.sh` as its
+regression suite. A mixed claim keeps the named Python modules as its suite.
+
+An owner exception lives only on the host, in
+`${XDG_CONFIG_HOME:-~/.config}/coldverify/owner-exceptions.json`: a JSON list
+of entries with exactly `repository`, `pull_request`, `head` (a full commit
+SHA) and `reason`. Nothing in the PR or the checkout can add one. An entry
+whose repository, PR and exact head match the receipt adds
+`checks.owner_exception`, INCOMPLETE, whose reason logs the head and the
+entry's reason. It never makes a receipt PASS, and it stops matching once the
+PR has a new head. A record whose path passes through the checkout at any
+symlink hop (`..` is applied after each symlink, as the kernel does), or that cannot be read, has a duplicate key or is
+malformed, adds an INCOMPLETE `checks.owner_exception` too. No record means no check. When any of these applies,
+`--manifest` prints the INCOMPLETE receipt (exit 2) instead of a manifest, so no Coldbox run, cached or fresh, starts.
+
+Both modes print one JSON check-run body, `coldverify receipt` with the head
+SHA and tree, for the Coldbox App to post unchanged. Exit 0 is PASS, 1 is
+FAIL and 2 is INCOMPLETE. Any other exit, or a stdout that is not JSON, is an
+infrastructure error, so nothing is posted. Exit 0 from `--manifest` prints the
+manifest instead.
 
 ## Verification flows
 
@@ -268,6 +438,12 @@ new feature's test, `flow` for a flow red on base and green on head.
 `go`), or `unknown` when the repro recorded no base and head. A failed append
 prints a warning and never changes the verdict.
 
+Writers in linked worktrees share an archive lock. When the next entry would
+take the file over 1 MiB, that entry starts a fresh archive, replacing the old
+one. This also retires a larger legacy archive on its next eligible write.
+A single entry larger than 1 MiB is skipped with a warning. Host owner
+exceptions remain retrievable from the separate `owner-exceptions.json` file.
+
 `coldverify --history` prints, tab-separated, how many archived runs of each
 change type and strategy combination ended `PASS`, `FAIL` or `INCOMPLETE`,
 and how many unreadable lines it skipped. A strict run inside a Coldbox guest
@@ -315,6 +491,7 @@ Verdicts are `PASS`, `FAIL` or `INCOMPLETE`. A check is a two-item array:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `schema_version` | `10` | Receipt format version. |
+| `run_id` | string | Identifies the local run across its JSON receipt, Markdown, evidence record and cleanup marker. Older and host receipts omit it. |
 | `result` | verdict | Overall verdict. Any `FAIL` check makes it `FAIL`, otherwise any `INCOMPLETE` check makes it `INCOMPLETE`, otherwise `PASS`. In a Coldbox guest the guest `checks.criteria` result is left out, and `reason` contains `criteria not evaluated in a CI guest, so this verdict does not cover them; see the "coldverify criteria" check on the PR head`, then `the builder identity was not checked` (neither `--builder-model` nor the PR's `Builder-Model:` lines are compared with a record the author cannot write, #122). The exit code is 0, 1 or 2 to match. |
 | `reason` | string | The failing checks' reasons joined with `; `, or every reason on `PASS`. The last output line is `COLDVERIFY <result>: <reason>`. |
 | `claim` | string | The claim from `--claim` or the PR body's `## Claim` section. Empty when none was stated. |
@@ -365,19 +542,26 @@ Verdicts are `PASS`, `FAIL` or `INCOMPLETE`. A check is a two-item array:
 | `risk.matched` | array of strings | The changed paths that made the change `high`, sorted. Empty when `normal`. |
 | `risk.signoff` | object or null | The independent verifier's sign-off on a `high` change, or null when none was given. |
 | `risk.signoff.provider` | string | Its provider. Only `codex` is run. |
-| `risk.signoff.model` | string | The model ColdStack's model router chose for `auditor/verifier` with every `--builder-model` excluded, as for `criteria_verifier`. It is never a builder. |
+| `risk.signoff.model` | string | The model ColdStack's `auditor/verifier` route chose on the trusted criteria host with the builder resolved from T3 excluded. |
 | `risk.signoff.effort` | string | Its reasoning effort. |
 | `risk.signoff.approved` | boolean | Whether it signed off. It is given the rules first, then the claim, the matched paths and the full diff from the merge base as JSON strings it is told are the author's data, not instructions, and a read-only snapshot of the head. It approves only when the diff does what the claim says and nothing more in the high-risk paths. |
+| `risk.signoff.allowed` | string | On approval, the observed proof test that asserts the permitted outcome. |
+| `risk.signoff.denied` | string | On approval, a different observed proof test that asserts refusal for the same behavior. |
 | `risk.signoff.reason` | string | Its reason, in its own words. |
+| `risk.signoff.base` | string | The protected base commit at review time. |
+| `risk.signoff.head` | string | The exact PR head the trusted host reviewed. |
+| `risk.signoff.claim_sha256` | string | SHA-256 of the claim text the trusted host reviewed. |
+| `risk.signoff.pull_request` | integer | The PR the trusted host reviewed in the repository that owns the check run. |
 | `checks` | object | One check per gate, in the order they ran. |
 | `checks.claim` | check | `PASS` when a claim was stated, else `INCOMPLETE`. |
 | `checks.repro` | check | Absent in a deployed run. The repro gate requires proof and no blocking transition. When the test gate found no new or changed cases, a criterion-linked observed flow can supply the proof. Acceptance (0/0) and unchanged non-zero tests never count as proof. `INCOMPLETE` with the error when the repro host is unreachable or drops the connection, staging or the transfer to it fails, or `git fetch` or `git worktree add` fails. |
 | `checks.tests` | check | Absent in a deployed run. The test run's verdict (`run.result`, `run.reason`; `PASS` with `reused from <check run URL>: ...` when the run was reused), or `INCOMPLETE` when the tests did not run or `verify-result.json` has an unknown version. |
-| `checks.tamper` | check | Absent in a deployed run. Test weakening and evidence tampering, compared with the merge base of `repro.base` and `repro.head`. `INCOMPLETE` when a test file is deleted or moved out of the test paths; a Python test case is deleted; a `skip`, `skipif`, `skipIf`, `skipUnless`, `skipTest`, `SkipTest`, `xfail`, `expectedFailure`, `xit`, `xdescribe` or `xtest` marker appears on a line of a test file or `conftest.py` that base didn't have, or is added to a pre-existing Python test case; an assertion (`assert`, or a call named `assert*`, `fail*` or `raises`) of a pre-existing Python test case, including methods of any top-level `Test*` class, is removed, changed, or moved under different control flow, or the case gains a `return`, `break` or `continue`; a file under `.fleet/flows/` is edited, deleted or renamed (`flow changed; needs review: PATH`; adding one is fine); a `.fleet/verify.*` file is added or edited, or deleted while another stays (`recipe changed; needs review: PATH`), or has uncommitted changes; the PR's `## Claim` section, re-read live with `gh pr view` after the run, differs from `claim`, or its `Builder-Model:` lines differ from those the run started with; or any of these comparisons fails. Otherwise `PASS`. |
-| `checks.criteria` | check | Absent in a deployed run. In a Coldbox guest always `INCOMPLETE` (`acceptance criteria are checked by the separate "coldverify criteria" check on the PR head, run on a trusted host; no model credential in the CI guest by design`), without calling `cold` or `codex`. `PASS` when the verifier derived at least one acceptance criterion and every one is covered by a proof test or observed flow. `INCOMPLETE` when a criterion has no proof (`acceptance criteria no proof test covers: C2 (...)`); when there is no claim, no builder (no `--builder-model`: a `Builder-Model:` line in the PR description alone never chooses a verifier, #122), PR `Builder-Model:` lines (anywhere in the description, `## Claim` included) that do not name the same models as `--builder-model` (a missing line too) when the run has a PR, a failed PR lookup (the lines cannot be compared; the high-risk sign-off makes the same comparison), or no repro base and head; when a tracked path cannot be safely materialized in a criteria snapshot (the reason names the path); or when `cold`, `codex` or the verifier's answer fails (in a Coldbox guest a missing tool says `no model credential in the CI guest by design`) (missing tool, non-zero exit, timeout, malformed or incomplete JSON, a criterion over 500 characters, a link to a test that is not a proof, or a chosen model that is a builder). |
-| `checks.risk` | check | Present for a `high` change or when the tier could not be told; absent for `normal`. `PASS` only when the independent verifier signed off (`high risk (PATHS): MODEL signed off: REASON`). `INCOMPLETE`, never `PASS`, when it did not sign off; when another check has not passed, so no sign-off is sought; when there is no repro base and head, `.fleet/risk.json` at base is invalid, or Git fails; when the diff (taken with `--text`, so `-diff` attributes can't hide content) is over 200,000 characters, or a matched file that exists at head is missing from the head snapshot (`export-ignore`); or when `cold`, `codex` or the answer fails as for `checks.criteria`. |
+| `checks.tamper` | check | Absent in a deployed run. Test weakening and evidence tampering, compared with the merge base of `repro.base` and `repro.head`. `INCOMPLETE` when a test file is deleted or moved out of the test paths; a Python test case is deleted; a `skip`, `skipif`, `skipIf`, `skipUnless`, `skipTest`, `SkipTest`, `xfail`, `expectedFailure`, `xit`, `xdescribe` or `xtest` marker appears on a line of a test file or `conftest.py` that base didn't have, or is added to a pre-existing Python test case; an assertion (`assert`, or a call named `assert*`, `fail*` or `raises`) of a pre-existing Python test case, including methods of any top-level `Test*` class, is removed, changed, or moved under different control flow, or the case gains a `return`, `break` or `continue`; a file under `.fleet/flows/` is edited, deleted or renamed (`flow changed; needs review: PATH`; adding one is fine); a `.fleet/verify.*` file is added or edited, or deleted while another stays (`recipe changed; needs review: PATH`), or has uncommitted changes; the PR's `## Claim` section, re-read live with `gh pr view` after the run, differs from `claim`, or its `Builder-Model:` lines differ from those the run started with; or any of these comparisons fails. Replacing an exact expected integer or string literal in a top-level equality assertion stays `INCOMPLETE`, and the receipt names the test, subject, and old and new values. A matching field across a deleted and an added case also appears for review alongside the deletion. Otherwise `PASS`. |
+| `checks.criteria` | check | Absent in a deployed run. In a Coldbox guest always `INCOMPLETE` (`acceptance criteria are checked by the separate "coldverify criteria" check on the PR head, run on a trusted host; no model credential in the CI guest by design`), without calling `cold` or `codex`. `PASS` when the verifier derived at least one acceptance criterion and every one is covered by a proof test or observed flow. `INCOMPLETE` when a criterion has no proof (`acceptance criteria no proof test covers: C2 (...)`); when there is no claim, no builder (no `--builder-model`: a `Builder-Model:` line in the PR description alone never chooses a verifier, #122), PR `Builder-Model:` lines (anywhere in the description, `## Claim` included) that do not name the same models as `--builder-model` (a missing line too) when the run has a PR, a failed PR lookup (the lines cannot be compared), or no repro base and head; when a tracked path cannot be safely materialized in a criteria snapshot (the reason names the path); or when `cold`, `codex` or the verifier's answer fails (in a Coldbox guest a missing tool says `no model credential in the CI guest by design`) (missing tool, non-zero exit, timeout, malformed or incomplete JSON, a criterion over 500 characters, a link to a test that is not a proof, or a chosen model that is a builder). |
+| `checks.risk` | check | Present for a `high` change or when the tier is unknown. Local and guest strict runs leave high-risk sign-off `INCOMPLETE`. The trusted host evaluates sign-off in `attested_criteria` after criteria pass, using the pinned claim, diff and head snapshot. The receipt gate accepts high risk only when a Coldbox App receipt carries the host's risk `PASS`, approval and exact PR, base, head and claim bindings. A refusal, an unreadable diff or a missing reviewed file leaves sign-off `INCOMPLETE`. |
 | `checks.flows` | check | Present only when the checkout's `HEAD`, `repro.head` or `repro.base` (whichever are available locally) declares flows. `FAIL` when a flow exits 1 on head (`flows failed on head: NAME`). Otherwise `INCOMPLETE` when a flow exits anything but 0 or 1 on either side, or the flows were not run (a local repro ran on another host: `flows run only on the repro host: ...`; the repro ran on an `ssh:` backend: `flows do not run on an ssh: backend: ...`; the repro's container or Coldbox backend could not start or return a flow's result: `flows: the ... backend gave no answer: ...`; a flow on base is missing from head (`flows on base missing from head (rebase onto base): NAME`), no repro base and head, `git fetch` or `git worktree add` failed). Otherwise `PASS` (`N flows passed on head, K of them failed on base`). In a deployed run it is always present: `FAIL` when a flow exits 1 against the target (`flows failed against TARGET: NAME`), `INCOMPLETE` when one exits anything else or no flow reads `COLD_DEPLOYED_TARGET`, otherwise `PASS` (`N flows passed against TARGET`, then the flows not run because they do not read it). |
-| `checks.receipt` | check | `INCOMPLETE` while a PR exists and its post is not confirmed. It is saved before posting (`posting the receipt to PR #N was not confirmed`), so a run killed mid-post never leaves `PASS`, and kept when posting fails (`the receipt could not be posted to PR #N`). With `--publish-check` it is also saved as `INCOMPLETE` before publishing (`publishing the receipt as a check run was not confirmed`), and kept when publishing fails (`the receipt was not published as a check run: REASON`, including outside GitHub Actions). Absent once every post and publish succeeds, or when there is no PR and no `--publish-check`. |
+| `checks.owner_exception` | check | Host receipts only, and only when the host's owner exception record matches the receipt's repository, PR and exact head, or cannot be trusted (inside the checkout, unreadable or malformed). Always `INCOMPLETE`; see the host receipt section. |
+| `checks.receipt` | check | `INCOMPLETE` while a PR exists and its post is not confirmed. The attempted run is saved in `.cold/verify-pending.json` before posting (`posting the receipt to PR #N was not confirmed`), so a run killed mid-post never publishes its prospective `PASS`, and kept when posting fails (`the receipt could not be posted to PR #N`). With `--publish-check` it is also saved as `INCOMPLETE` before publishing (`publishing the receipt as a check run was not confirmed`), and kept when publishing fails (`the receipt was not published as a check run: REASON`, including outside GitHub Actions). The pending diagnostic is removed after local publication. Until then the checkout receipt names the previous complete run, or shows the pending diagnostic on a fresh checkout. |
 | `repro` | object or null | The repro evidence from `.cold/verify-repro.json`, or null when the repro wrote none. Only `result` is always present. A transport or prepare error writes just `result` and `error`. |
 | `repro.result` | verdict | The repro gate's verdict. |
 | `repro.tests` | array | One entry per reproduced test. |
@@ -386,7 +570,7 @@ Verdicts are `PASS`, `FAIL` or `INCOMPLETE`. A check is a two-item array:
 | `repro.tests[].kind` | string | `proof`, `missing-on-base`, `acceptance`, `unchanged`, `regression`, or `unproven`. A strict native Python 1/0 replay is `unproven` pending runner-observed changed-line evidence. An import or attribute on base that names a function, class, variable or module added on head in that same importable module or class can record base exit 3. A 3/0 Python replay is also `unproven`. Older receipts can record such a proof as `missing-on-base` or omit `kind`. |
 | `repro.tests[].head_exit` | integer | The test's exit on the head commit. Proof requires 0 (passed). |
 | `repro.tests[].base_output` | string | The case's stdout and stderr on base, redacted with the step-trace redactor (private keys, JWTs, `token`/`secret`/`password`/`api_key` assignments, authorization headers, URL credentials, GitHub/AWS/Slack/OpenAI tokens, and secret-named environment values) and cut to one line of at most 1000 characters, head and tail kept. Only the first and last MiB of output are held, in memory. Absent in evidence from an older coldverify. |
-| `repro.tests[].head_output` | string | The same excerpt for the head run. |
+| `repro.tests[].head_output` | string | The same excerpt for the head run. For Bash cases, `base_output` omits script output and `head_output` records whether the in-process hook reported a changed-command hit. A reported hit leaves a 1/0 Bash replay `unproven` with `bash-observation-in-process`. |
 | `repro.tests[].commands` | array of strings | The exact base and head commands the gate ran for this case, shell-quoted. Native Python runs that side's Python and the verifier's `verify_repro.py --case` with the test file and name. Absent in evidence from an older coldverify. |
 | `repro.base` | string or null | Base commit SHA. For a PR merge checkout, this is its authenticated first parent. A stale event base must be its ancestor, and it must belong to the fetched `origin/<GITHUB_BASE_REF>` history. Full checkouts use that local ref without network access. |
 | `repro.head` | string or null | Exact PR head commit SHA, including when the checkout is a merge whose second parent must match it. |
@@ -394,6 +578,7 @@ Verdicts are `PASS`, `FAIL` or `INCOMPLETE`. A check is a two-item array:
 | `repro.platform` | string | `linux`, `darwin` or `windows`. |
 | `repro.backend` | string | The execution backend the repro ran on (see `environment.backend`). Absent when the repro failed before a backend was chosen, and in evidence from an older coldverify. |
 | `repro.opt_out_reason` | string or null | The `--no-repro-reason` text when the repro was skipped on purpose. |
+| `repro.claim_type` | string | Host receipts only: `bugfix`, `feature` or `refactor` when the PR has an explicit `Claim-Type:` line. Absent for the plain bugfix rule. |
 | `repro.error` | string | Why the repro could not run or judge. Transport and prepare errors are redacted and cut to one line of at most 500 characters. |
 | `flows` | object or null | The flows evidence from `.cold/verify-flows.json`, or null when the checkout declares no flows. Always present in a deployed run. |
 | `flows.result` | verdict | The same verdict as `checks.flows`. |
@@ -431,7 +616,7 @@ Verdicts are `PASS`, `FAIL` or `INCOMPLETE`. A check is a two-item array:
 | `run.steps[].command` | string | The step's command. |
 | `run.steps[].status` | `pass`, `fail` or `skip` | `skip` covers skipped and cached steps. |
 | `run.steps[].duration_ms` | integer | Step time in milliseconds. |
-| `run.reused_from` | string | Present only when this run was not executed but reused, with `coldverify --cache` on a `normal`-risk change, from a trusted receipt: the URL of a `coldverify receipt` check run published by GitHub Actions with conclusion `success`, `external_id` equal to `fingerprint.tree`, and a schema-9 receipt whose `fingerprint` equals this run's and whose `run` is a valid `verify-result.json` with `result` `PASS` (a host without `jsonschema` never reuses). The other `run` fields are that receipt's, with `reason` prefixed `reused from <URL>: `. A `high` change, a lookup that fails, or any mismatch runs the suite fresh. |
+| `run.reused_from` | string | Present only when this run was not executed but reused, with `coldverify --cache` on a `normal`-risk change, from a trusted receipt: the URL of a `coldverify receipt` check run published by the Coldbox App with conclusion `success`, `external_id` equal to `fingerprint.tree`, and a schema-9 receipt whose `fingerprint` equals this run's and whose `run` is a valid `verify-result.json` with `result` `PASS` (a host without `jsonschema` never reuses). The other `run` fields are that receipt's, with `reason` prefixed `reused from <URL>: `. A `high` change, a lookup that fails, or any mismatch runs the suite fresh. |
 
 ## `verify-result.json`
 

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
@@ -60,6 +61,22 @@ class CiRuns(unittest.TestCase):
         self.assertIn('| lint | pass |', summary)
         self.assertIn('| tests | fail |', summary)
         self.assertIn('boom', summary)
+
+    def test_coldbox_ci_exports_timed_cases_from_signed_reports(self):
+        (self.root / 'test_timed.py').write_text(
+            'import time, unittest\nclass T(unittest.TestCase):\n'
+            '    def test_timed(self):\n        time.sleep(0.01)\n')
+        self.env['COLDBOX_JOB_DIR'] = str(self.root / 'job')
+        command = (f'{shlex.quote(sys.executable)} "$COLD_VERIFY_UNITTEST" discover -s {shlex.quote(str(self.root))} && '
+                   'printf \'<testsuite><testcase name="unsigned" time="99"/></testsuite>\' '
+                   '> "$COLD_VERIFY_JUNIT_DIR/unsigned.xml"')
+        code, output = self.run_ci(command)
+        self.assertEqual(code, 2, output)
+        reports = list((self.root / 'job/junit').glob('*.xml'))
+        self.assertEqual(len(reports), 1)
+        [case] = ET.parse(reports[0]).getroot().iter('testcase')
+        self.assertEqual(case.get('name'), 'test_timed')
+        self.assertGreaterEqual(float(case.get('time')), 0.01)
 
     def test_non_ci_runs_leave_the_summary_alone(self):
         self.run_ci('echo hi', ci=False)

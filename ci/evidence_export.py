@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
-import uuid
 
 MARKER = '.cold-artifact.json'
 RECORD = Path('.cold/verify-evidence.json')
@@ -84,17 +83,17 @@ def evidence_record(receipt, repo, root, run_id, retained, claim_source):
     return record
 
 
-def export(root, receipt, producer, claim_source, environ=os.environ):
+def export(root, destination, receipt, producer, claim_source, environ=os.environ):
     root = Path(root)
     repo = repository(root, environ)
     now = datetime.now(timezone.utc)
-    run_id = uuid.uuid4().hex
+    run_id = receipt['run_id']
     commit = receipt['commit']
     known = repo and commit and re.fullmatch(r'[0-9a-f]{40}', commit)
-    marker = write_marker(root / '.cold', producer, CHECKOUT_DAYS, run_id=run_id,
+    marker = write_marker(destination / '.cold', producer, CHECKOUT_DAYS, run_id=run_id,
                           repo={'name': repo, 'commit': commit} if known else None, now=now)
     if not known:
         return None
-    record = evidence_record(receipt, repo, root, run_id, marker['retention'], claim_source)
-    (root / RECORD).write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+    record = evidence_record(receipt, repo, destination, run_id, marker['retention'], claim_source)
+    (destination / RECORD).write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
     return record

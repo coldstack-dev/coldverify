@@ -9,8 +9,10 @@ Every CI run prints `coldverify environment: <sha256>`. The hash covers the gues
 
 ## Secret scan
 
-The scan runs release-check's own scanner (`Scanner.file` from `/opt/release-check/release_check.py`) over every file
-the pull request adds or changes. It reports `secrets` findings on the lines the pull request adds. It also reports
+The scan runs release-check's `Scanner.file` over every file the pull request adds or changes. Coldbox supplies the
+scanner in a sibling `release-check` directory. Standalone clones and Python installs include a copy from
+[Coldrelease](https://github.com/TayHCode/coldrelease/blob/aa42a4730f3d0d65fd7a867f1c61649adf766237/release_check.py).
+It reports `secrets` findings on the lines the pull request adds. It also reports
 credential files, such as `*.pem`, when the pull request adds them. Private data such as host names is not reported,
 because these repositories are private.
 
@@ -106,3 +108,20 @@ A change is docs only when all of these hold; anything else, or any git error, r
 
 Code that reads every `.md` file without naming the file or its folder (a whole-repository scan) is not caught. Such a
 miss shows on the push to main, which always runs the full suite.
+
+The pull request may say what kind of change it is with one `Claim-Type:` line (`bugfix`, `feature`, `refactor` or
+`docs`, lowercase). A second line, another value or a missing colon exits 2 (`COLDVERIFY CI INCOMPLETE`) before the suite. Without the
+line, the rules above apply unchanged. With a code type, the docs-only lane is never taken and everything runs;
+an explicit type only tightens the repro rule. `bugfix` needs bug-fix repro evidence whatever the title or branch says,
+`feature` needs a repro test of kind `missing-on-base` that exits 3 on base (missing only names the change adds) and 0
+on head, and `refactor` needs a changed test of kind `acceptance` that exits 0 on base and on head, with no regression,
+on top of the title and branch rule. With
+`Claim-Type: docs`:
+
+- A change that is not docs only exits 2: `COLDVERIFY CI INCOMPLETE: the PR claims "Claim-Type: docs" but the change is
+  not docs only`.
+- Every changed `.md` file that still exists must be UTF-8, and every relative Markdown link in it (outside code),
+  inline (balanced parentheses kept) or reference style, must resolve to a path inside the checkout. A link in any tracked `.md` file to a page the
+  change deletes fails too. A link with a scheme, or one to an anchor only, is not checked. Otherwise CI
+  exits 1 with `COLDVERIFY CI FAIL: docs check:` and the broken links.
+- When both hold, the pass line adds `links and UTF-8 checked`. The tests still did not run.

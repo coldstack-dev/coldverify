@@ -129,9 +129,12 @@ def store(cache_dir, key, step, head, tree):
     path = entry_path(cache_dir, key)
     path.parent.mkdir(parents=True, exist_ok=True)
     scratch = path.with_name(f'{path.name}.{os.getpid()}.tmp')
-    scratch.write_text(json.dumps({'schema_version': CACHE_SCHEMA, 'key': key, 'step': step, 'head': head, 'tree': tree}),
-                       encoding='utf-8')
-    os.replace(scratch, path)
+    try:
+        scratch.write_text(json.dumps({'schema_version': CACHE_SCHEMA, 'key': key, 'step': step, 'head': head, 'tree': tree}),
+                           encoding='utf-8')
+        os.replace(scratch, path)
+    finally:
+        scratch.unlink(missing_ok=True)
 
 
 def step_key(root, title, inputs):

@@ -178,8 +178,17 @@ class Install(unittest.TestCase):
                                cwd=self.folder, text=True, capture_output=True, check=True).stdout.strip()
         package = Path(where).parents[1]
         for shipped in ('coldverify', 'ci/fleet-verify.sh', 'ci/linux-verify.py', 'ci/npm_content_cache.py', 'ci/filter-model.json',
+                        'ci/vendor/coldrelease/release_check.py', 'ci/vendor/coldrelease/LICENSE',
                         'skills/create-verification-skill/SKILL.md'):
             self.assertTrue((package / shipped).is_file(), shipped)
+
+        sample = self.folder / 'sample'
+        sample.mkdir()
+        git(sample, 'init', '--quiet')
+        initialized = subprocess.run([str(self.venv / 'bin/coldverify'), 'init'], cwd=sample, env=env,
+                                     text=True, capture_output=True, timeout=60)
+        self.assertEqual(initialized.returncode, 0, initialized.stderr)
+        self.assertTrue((sample / '.github/workflows/coldverify.yml').is_file())
 
     def test_pip_install_from_a_checkout_gives_a_coldverify_command_with_the_engine_and_the_commit(self):
         self.run_in_venv('pip', 'install', '-q', str(self.source))

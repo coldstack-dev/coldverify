@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import verify_cache
@@ -120,7 +121,10 @@ def scan_base(root, pull):
 
 
 def load_release_check():
-    spec = importlib.util.spec_from_file_location('release_check', RELEASE_CHECK)
+    scanner = RELEASE_CHECK
+    if not scanner.is_file():
+        scanner = ROOT / 'ci' / 'vendor' / 'coldrelease' / 'release_check.py'
+    spec = importlib.util.spec_from_file_location('release_check', scanner)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -318,6 +322,38 @@ def docs_only(root):
     except Exception:
         return None
     return paths
+
+
+MARKDOWN_LINK = re.compile(r'\]\(\s*(?:<([^<>\n]*)>|([^()\s]*(?:\([^()\s]*\)[^()\s]*)*))')
+MARKDOWN_REFERENCE = re.compile(r'^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*(?:<([^<>\n]*)>|(\S+))', re.MULTILINE)
+MARKDOWN_CODE = re.compile(r'^(`{3,}|~{3,}).*?^\1[ \t]*$|`[^`\n]*`', re.MULTILINE | re.DOTALL)
+EXTERNAL_LINK = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*:|#')
+
+
+def broken_links(root, paths):
+    root = Path(root).resolve()
+    changed = {(root / path).resolve() for path in paths}
+    tracked = os.fsdecode(verify_repro.git(root, 'ls-files', '-z', '--', '*.md')).split('\0')
+    broken = []
+    for path in dict.fromkeys([*paths, *filter(None, tracked)]):
+        source = root / path
+        if not source.exists():
+            continue
+        try:
+            text = MARKDOWN_CODE.sub('', source.read_text(encoding='utf-8'))
+        except (OSError, UnicodeDecodeError):
+            if path in paths:
+                broken.append(f'{path} is not readable UTF-8')
+            continue
+        for link in (quoted or bare for quoted, bare in MARKDOWN_LINK.findall(text) + MARKDOWN_REFERENCE.findall(text)):
+            if EXTERNAL_LINK.match(link):
+                continue
+            relative = urllib.parse.unquote(link.partition('#')[0].partition('?')[0])
+            found = ((root / relative.lstrip('/')) if relative.startswith('/') else (source.parent / relative)).resolve()
+            missing = not (found == root or root in found.parents) or not found.exists()
+            if missing and (path in paths or found in changed):
+                broken.append(f'{path} links to missing {link}')
+    return broken
 
 
 def run(root):

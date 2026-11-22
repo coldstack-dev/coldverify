@@ -1,0 +1,95 @@
+name: Coldverify
+'on': [pull_request, push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, coldbox]
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      card: ${{ steps.card.outputs.body }}
+    env:
+      COLD_VERIFY_BACKEND: local
+      REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ env.REVISION }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the pinned verifier and evidence scanner
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap
+          for source in coldverify@0c088cbd91e4b59ff8768aa3ea3b9945453eef79 coldrelease@aa42a4730f3d0d65fd7a867f1c61649adf766237; do
+            repo=${source%@*}
+            git init -q "$repo"
+            git -C "$repo" fetch -q --depth=1 "https://github.com/TayHCode/$repo.git" "${source#*@}"
+            git -C "$repo" checkout -q --detach FETCH_HEAD
+          done
+          ln -s coldrelease release-check
+          echo "PYTHONPATH=$RUNNER_TEMP/coldverify/ci:$RUNNER_TEMP/coldrelease" >> "$GITHUB_ENV"
+      - name: Verify a push or manual run
+        if: github.event_name != 'pull_request'
+        run: python3 -P "$RUNNER_TEMP/coldverify/coldverify" --ci --compat --no-cache
+      - name: Verify the claim on the PR revision
+        if: github.event_name == 'pull_request'
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -P "$RUNNER_TEMP/coldverify/coldverify" --ci --no-cache
+      - name: Stage screened evidence
+        id: screen
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && (steps.verify.outcome == 'success' || steps.verify.outcome == 'failure') }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          bundle="$(mktemp -d)/evidence"
+          python3 -P - "$GITHUB_WORKSPACE" "$REVISION" "$bundle" <<'PY'
+@evidence_bundle@
+          PY
+          if [[ -d "$bundle" ]]; then
+            echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload screened evidence
+        id: upload
+        if: ${{ !cancelled() && github.event.repository.private && steps.screen.outputs.bundle != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: coldverify-evidence-${{ github.run_attempt }}
+          path: ${{ steps.screen.outputs.bundle }}
+          include-hidden-files: true
+          if-no-files-found: error
+      - name: Show the proof card
+        id: card
+        if: ${{ !cancelled() && steps.screen.outputs.bundle != '' }}
+        working-directory: ${{ runner.temp }}
+        env:
+          BUNDLE: ${{ steps.screen.outputs.bundle }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          card="$(mktemp)"
+          python3 -P - "$BUNDLE/.cold/verify-receipt.json" > "$card" <<'PY'
+@proof_card@
+          PY
+          if [[ -n "$ARTIFACT_URL" ]]; then
+            printf '\n[Screened evidence](%s)\n' "$ARTIFACT_URL" >> "$card"
+          fi
+          cat "$card" >> "$GITHUB_STEP_SUMMARY"
+          printf 'body=%s\n' "$(python3 -c 'import json, sys; print(json.dumps(sys.stdin.read()))' < "$card")" >> "$GITHUB_OUTPUT"
+  comment:
+    needs: verify
+    if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && needs.verify.outputs.card != '' }}
+    runs-on: [self-hosted, coldbox]
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Post the screened proof card
+        env:
+          CARD: ${{ fromJSON(needs.verify.outputs.card) }}
+          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file - <<< "$CARD"

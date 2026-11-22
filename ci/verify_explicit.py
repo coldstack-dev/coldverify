@@ -1,4 +1,5 @@
 """Run a caller's test command on an explicit base and head commit and record it as the repro."""
+import functools
 import json
 import platform
 import re
@@ -23,6 +24,10 @@ NAME = 'test command'
 CODES = {'proof': 0, 'unproven': 2}
 OFFLINE = re.compile(r'Temporary failure in name resolution|Name or service not known|Network is unreachable|'
                      r'ENETUNREACH|EAI_AGAIN|ENOTFOUND|Could not resolve host|nodename nor servname')
+BLOCK_PATH = '.cold/pr-body-block.md'
+OBJECT = r'[0-9a-f]{40}(?:[0-9a-f]{24})?'
+MARKER = re.compile(r'<!--\s*coldverify-receipt', re.IGNORECASE)
+BLOCK = re.compile(rf'<!-- coldverify-receipt head=({OBJECT}) tree=({OBJECT}) claim_sha256=([0-9a-f]{{64}}) -->')
 
 
 def placement():
@@ -211,3 +216,86 @@ def run(root, base, head, command, setup=None, suite=None):
     shutil.rmtree(root / verify_flows.ARTIFACTS, ignore_errors=True)
     (root / verify_receipt.REPRO_PATH).write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     return CODES.get(report['tests'][0]['kind'], 1) if report['tests'] else 2
+
+
+def claim_sha256(claim):
+    return verify_receipt.claim_digest(claim.replace('\r\n', '\n').strip())
+
+
+def body_block(root, head, claim):
+    (Path(root) / BLOCK_PATH).unlink(missing_ok=True)
+    tree = verify_receipt.revision(root, f'{head}^{{tree}}')
+    if not tree:
+        return None
+    block = f'<!-- coldverify-receipt head={head} tree={tree} claim_sha256={claim_sha256(claim)} -->'
+    (Path(root) / BLOCK_PATH).write_text(block + '\n', encoding='utf-8')
+    return block
+
+
+def block_problem(root, pull):
+    body = pull['body']
+    blocks = BLOCK.findall(body)
+    if len(MARKER.findall(body)) != len(blocks):
+        return 'the PR body has a malformed coldverify receipt block; replace it with the block coldverify printed'
+    if not blocks:
+        return None
+    if len(set(blocks)) > 1:
+        return 'the PR body has more than one coldverify receipt block; keep only the current one'
+    head, tree, digest = blocks[0]
+    if head != pull['headRefOid']:
+        return (f"stale receipt block: the PR body block is for head {head}, but the PR head is {pull['headRefOid']}; "
+                'rerun coldverify for the new head and replace the block')
+    if tree != verify_receipt.revision(root, f'{head}^{{tree}}'):
+        return f'stale receipt block: tree {tree} is not the tree of head {head}'
+    if digest != claim_sha256(verify_receipt.claim_from(body.replace('\r\n', '\n'))):
+        return 'stale receipt block: its claim digest does not match the "## Claim" section of the PR body'
+    return None
+
+
+def block_problems(root, checkout):
+    issued = {}
+    try:
+        event = (verify_receipt.pull_request(root)
+                 if verify_repro.pr_event_applies(root) and os.environ.get('GITHUB_EVENT_PATH') else None)
+        pull = verify_receipt.live_pull(root, event[0] if event else None)
+        if pull is not None:
+            problem = block_problem(root, pull)
+            return {'*': problem} if problem else {}
+        for check in verify_receipt.published_runs(root, checkout, ''):
+            if verify_receipt.distrust(check):
+                continue
+            try:
+                number = json.loads(check['output']['text']).get('pull_request')
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            if type(number) is int:
+                issued.setdefault(number, []).append(check.get('html_url'))
+    except (verify_receipt.GitHubError, verify_receipt.PullRequestUnknown, OSError, ValueError, KeyError, TypeError) as error:
+        return {'?': f'could not read the PR body to check its receipt block: {error}'}
+    problems = {}
+    for number, urls in sorted(issued.items()):
+        try:
+            problem = block_problem(root, verify_receipt.live_pull(root, number))
+        except verify_receipt.GitHubError as error:
+            problem = f'could not read PR #{number} to check its receipt block: {error}'
+        if problem:
+            problems.update(dict.fromkeys(urls, problem))
+    return problems
+
+
+def require_current(root, claim):
+    originals = verify_receipt.live_pull, verify_receipt.published_runs
+    verify_receipt.live_pull = functools.cache(originals[0])
+    verify_receipt.published_runs = functools.cache(originals[1])
+    try:
+        checkout = verify_receipt.revision(root, 'HEAD')
+        problems = block_problems(root, checkout)
+        if '*' in problems:
+            return 'INCOMPLETE', problems['*']
+        result, reason = verify_receipt.require(root, claim)
+        if verify_receipt.revision(root, 'HEAD') != checkout:
+            return 'INCOMPLETE', 'the checkout moved while the receipt was checked; rerun --require-receipt'
+        problem = (problems.get('?') or problems.get(reason.split(' ', 1)[0])) if result == 'PASS' else None
+        return ('INCOMPLETE', problem) if problem else (result, reason)
+    finally:
+        verify_receipt.live_pull, verify_receipt.published_runs = originals

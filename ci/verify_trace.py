@@ -184,12 +184,13 @@ def signed(path, key):
         return False
 
 
-def junit_totals(directory, key):
+def junit_totals(directory, key, export=None):
     """Totals over every testcase in directory/*.xml, or None when the run wrote no XML there."""
     files = sorted(Path(directory).glob('*.xml'))
     if not files:
         return None
     totals = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0, 'unreadable': [], 'unsigned': []}
+    collected = ET.Element('testsuite', name='coldverify') if export is not None else None
     for path in files:
         if not signed(path, key):
             totals['unsigned'].append(path.name)
@@ -206,6 +207,17 @@ def junit_totals(directory, key):
             outcome = next((child.tag for child in case if child.tag in ('failure', 'error', 'skipped')), None)
             if outcome:
                 totals['failures' if outcome == 'failure' else 'errors' if outcome == 'error' else 'skipped'] += 1
+            if collected is not None:
+                fields = {name: case.attrib[name] for name in ('classname', 'name', 'time') if name in case.attrib}
+                saved = ET.SubElement(collected, 'testcase', fields)
+                if outcome:
+                    ET.SubElement(saved, outcome)
+    if collected is not None and len(collected):
+        try:
+            export.mkdir(parents=True, exist_ok=True)
+            ET.ElementTree(collected).write(export / f'coldverify-{uuid.uuid4().hex}.xml', encoding='utf-8', xml_declaration=True)
+        except OSError:
+            print('WARNING: Could not write ColdVerify JUnit for Coldbox', file=sys.stderr)
     return totals
 
 
@@ -330,7 +342,8 @@ def run(command, root, env=None, gate=False, no_cache=False, ci=False, strict=Tr
                 infrastructure_phase = SuitePhase(phase)
             context.update(exported)
         finished = steps.finish(code)
-        totals = junit_totals(junit, key)
+        job = environ.get('COLDBOX_JOB_DIR') if ci else None
+        totals = junit_totals(junit, key, export=Path(job) / 'junit' if job else None)
         rows = list(records(finished, head, recipes, uuid.uuid4().hex, context, (begin, locked), setup))
         with (root / HISTORY_PATH).open('a', encoding='utf-8') as history:
             lock(history)

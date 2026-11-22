@@ -6,7 +6,12 @@
     "ci/verification-platforms.json",
     "ci/VERIFICATION-PLATFORMS.md",
     "docs/evidence/",
-    "ops/",
+    "ops/coldverify-deployed-check.service",
+    "ops/coldverify-deployed-check.timer",
+    "ops/coldverify-guest-refresh.service",
+    "ops/coldverify-guest-refresh.timer",
+    "ops/deployed-check.sh",
+    "ops/guest-refresh.sh",
     "tests/test_fleet_policy.py",
     "tests/test_ops_guest_deploy.py",
     "tests/test_workflow_runners.py",
@@ -39,7 +44,7 @@
     },
     {
       "file": "README.md",
-      "line": 113,
+      "line": 146,
       "argv": [
         "python3",
         "-m",

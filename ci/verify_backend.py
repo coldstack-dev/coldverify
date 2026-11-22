@@ -20,6 +20,7 @@ SPEC = re.compile(r'local|coldbox(?:-api)?|ssh:[A-Za-z0-9][A-Za-z0-9._@-]*|conta
 SSH = ['ssh', '-o', 'BatchMode=yes']
 POLL_SECONDS = 15
 POLL_LIMIT = 7200
+EXEC_INTERFACE = 'cold.exec/v0'
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 REMOTE_EXEC = ('import shlex, subprocess, sys; sys.exit(subprocess.call([*sys.argv[1:-2], shlex.join(['
                '"coldbox", "vm", "exec", sys.argv[-2], "--", "sh", "-c", sys.argv[-1]])]))')
@@ -95,11 +96,12 @@ def reason(result):
     return shorten(' '.join(result.stderr.split()) or f'exit {result.returncode}')
 
 
-def unfinished(result):
-    try:
-        receipt = json.loads(result.stdout)
-    except ValueError:
-        receipt = None
+def unfinished(result, receipt=None):
+    if receipt is None:
+        try:
+            receipt = json.loads(result.stdout)
+        except ValueError:
+            receipt = None
     if not isinstance(receipt, dict) or not receipt.get('error'):
         return reason(result)
     return shorten(f"exit {result.returncode}, {printable(receipt.get('cause') or 'no cause')}: {printable(receipt['error'])}")
@@ -109,12 +111,12 @@ def printable(value):
     return ' '.join(''.join(char if char.isprintable() else ' ' for char in str(value)).split())
 
 
-def reply(result, what):
+def reply(result, what, codes=(0,)):
     try:
         value = json.loads(result.stdout)
     except ValueError:
         value = None
-    if result.returncode not in (0, 1) or not isinstance(value, dict):
+    if result.returncode not in codes or not isinstance(value, dict):
         raise Unavailable(f'the {what} api gave no answer: {reason(result)}')
     return value
 
@@ -173,28 +175,45 @@ def trusted_suite(root, suite, env):
     raise Unavailable('the Coldbox suite did not reach a consistent pass or fail verdict')
 
 
-def submit(repo, sha):
-    """Run `coldbox checks` on repo at sha through `coldbox api`; return 0 for pass and 1 for fail, raise NoApi when coldbox has no api."""
+def submit(repo, sha, root):
+    """Run a pinned revision through Coldbox and save its terminal evidence in root."""
+    if not re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9._-]+', repo) or repo.split('/')[1] in ('.', '..'):
+        raise Unavailable('the Coldbox API requires OWNER/REPO')
+    if not re.fullmatch(r'[0-9a-f]{40}', sha):
+        raise Unavailable('the Coldbox API requires a full lowercase commit SHA')
     _, run, what = coldbox_host()
     deadline = time.monotonic() + POLL_LIMIT
-    submitted = api(run, what, deadline, 'submit', '--repo', repo, '--sha', sha)
-    if submitted.returncode == 2 and "invalid choice: 'api'" in submitted.stderr:
+    version = api(run, what, deadline, 'version')
+    if version.returncode == 2 and "invalid choice: 'api'" in version.stderr:
         raise NoApi(f'the {what} backend has no api subcommand')
+    contract = reply(version, what)
+    if (contract.get('interface'), contract.get('backend')) != (EXEC_INTERFACE, 'coldbox'):
+        raise Unavailable(f'the {what} api does not advertise {EXEC_INTERFACE} for Coldbox')
+    submitted = api(run, what, deadline, 'submit', '--repo', repo, '--sha', sha)
     if submitted.returncode:
         raise Unavailable(f'the {what} api refused the submission: {reason(submitted)}')
     name = reply(submitted, what).get('id')
-    if not isinstance(name, str) or not re.fullmatch(r'cbx-[A-Za-z0-9._-]+', name):
+    if not isinstance(name, str) or not re.fullmatch(r'cbx-[0-9]+-[0-9a-f]{6}-[a-z0-9-]+', name):
         raise Unavailable(f'the {what} api named an invalid submission {name!r}')
     try:
-        return await_receipt(run, what, deadline, name, repo, sha)
-    except Unavailable as error:
+        fetched, evidence = await_evidence(run, what, deadline, name, repo, sha)
+        path = store_evidence(root, name, evidence)
+        print(f'Coldbox evidence: {path}', flush=True)
+        if fetched.returncode == 125:
+            raise Unavailable(f'{name} on the {what} api has no pass or fail receipt: '
+                              f'{unfinished(fetched, evidence["receipt"])}')
+        return fetched.returncode
+    except (Unavailable, OSError) as error:
         raise ExecutionAborted(str(error)) from error
 
 
-def await_receipt(run, what, deadline, name, repo, sha):
+def await_evidence(run, what, deadline, name, repo, sha):
     shown = None
     while True:
-        state = reply(api(run, what, deadline, 'status', name), what).get('state')
+        status = reply(api(run, what, deadline, 'status', name), what)
+        if status.get('id') != name:
+            raise Unavailable(f'the {what} api returned status for a different submission than {name}')
+        state = status.get('state')
         if state in ('done', 'failed'):
             break
         if state not in ('queued', 'running'):
@@ -203,14 +222,42 @@ def await_receipt(run, what, deadline, name, repo, sha):
             print(f'{name} on the {what} api is {state}', file=sys.stderr, flush=True)
             shown = state
         time.sleep(max(0, min(POLL_SECONDS, deadline - time.monotonic())))
-    fetched = api(run, what, deadline, 'receipt', name)
-    if fetched.returncode not in (0, 1):
+    fetched = api(run, what, deadline, 'evidence', name)
+    if fetched.returncode not in (0, 1, 125) or not fetched.stdout.strip():
         raise Unavailable(f'{name} on the {what} api has no pass or fail receipt: {unfinished(fetched)}')
-    receipt = reply(fetched, what)
-    found = tuple(receipt.get(key) for key in ('schema', 'id', 'verdict', 'repo', 'sha'))
-    if found != ('coldbox.receipt/v1', name, 'fail' if fetched.returncode else 'pass', repo, sha):
-        raise Unavailable(f'{name} on the {what} api returned a receipt for {found}, not for {name} of {repo} at {sha}')
-    return fetched.returncode
+    evidence = reply(fetched, what, codes=(0, 1, 125))
+    receipt = evidence.get('receipt')
+    verdicts = {0: ('pass',), 1: ('fail',), 125: ('incomplete', 'refused', 'canceled', 'idle')}
+    if ((evidence.get('schema'), evidence.get('interface')) != ('coldbox.evidence/v1', EXEC_INTERFACE)
+            or not isinstance(receipt, dict)
+            or tuple(receipt.get(key) for key in ('schema', 'id', 'repo', 'sha')) != ('coldbox.receipt/v1', name, repo, sha)
+            or receipt.get('verdict') not in verdicts[fetched.returncode]):
+        raise Unavailable(f'the {what} api returned invalid evidence for {name} of {repo} at {sha}')
+    return fetched, evidence
+
+
+def store_evidence(root, name, evidence):
+    cold = root / '.cold'
+    directory = cold / 'coldbox-evidence'
+    if cold.is_symlink() or directory.is_symlink():
+        raise Unavailable('Coldbox evidence storage cannot be a symlink')
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        with (directory / '.gitignore').open('x') as ignore:
+            ignore.write('*\n')
+    except FileExistsError:
+        pass
+    path = directory / f'{name}.json'
+    staging = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory, delete=False)
+    pending = Path(staging.name)
+    try:
+        with staging:
+            json.dump(evidence, staging)
+            staging.write('\n')
+        os.replace(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
+    return path
 
 
 @contextlib.contextmanager

@@ -24,8 +24,20 @@ tests.
 One run result v1 record per strict run, written after the receipt. It is not
 written by `--compat` runs, or when the repository name or the full commit is
 unknown (no `GITHUB_REPOSITORY` and no `github.com` `origin` remote), because
-the shared schema requires both. A run removes the previous run's record before
-it starts.
+the shared schema requires both. A strict run copies the inventoried artifacts and writes its companions under
+`.cold/verify-runs/run-<run_id>/.cold/`, then switches `.cold/verify-current` with one rename.
+The checkout's receipt, Markdown, marker and shared-record paths follow that pointer.
+To read several files together, read the pointer once and use that directory as
+the root for every `.cold/...` path. The bundle reader does this automatically.
+A failed publication exits 2 and leaves the last completed set available. An
+unconfirmed PR post or check publication leaves the attempted run ID and an
+INCOMPLETE diagnostic in `.cold/verify-pending.json`. The first run also exposes
+that diagnostic at the JSON receipt path until a completed set is available.
+When a command finishes without a strict receipt (including `--compat` and the
+docs-only lane), it publishes only a fresh cleanup marker. Its public receipt
+and record paths then resolve to no file. Under the writer lock, each new run
+removes superseded and abandoned run directories older than 14 days. It keeps
+the selected directory regardless of age.
 
 | Run result field | From the receipt |
 | --- | --- |
@@ -52,13 +64,13 @@ unless the receipt is `PASS`.
 
 | Directory | Marker | Retention |
 | --- | --- | --- |
-| `.cold/` in the checkout, every run including `--compat`, written while holding `.cold/verify.lock` | `.cold/.cold-artifact.json` | `owner: coldverify`, `temporary`, expires 14 days after the run. A strict run adds `provenance.run_id` and `provenance.repo`. |
+| `.cold/` in the checkout, each completed run including `--compat`, written while holding `.cold/verify.lock` | `.cold/.cold-artifact.json` | `owner: coldverify`, `temporary`, expires 14 days after the run. A strict run adds `provenance.run_id` and `provenance.repo`. |
 | The repro stage copied to the repro host as `/tmp/cold-repro-<id>`, and the `cold-repro-*` working directory the repro creates for its base and head worktrees | `.cold-artifact.json` in each | `temporary`, expires 1 day after it was created. Coldverify removes both when the repro ends; the marker covers a run that was killed first. |
 | The Linux lane's `/tmp/cold-verify-<id>` on the runner | `.cold-artifact.json` in it | Same as the repro stage. |
 
-No marker sets `retention.preserved_at`: coldverify keeps no durable copy of
-the whole evidence directory. The job summary of a private repository's Actions
-run holds the receipt JSON, not the record or the other files.
+Checkout markers remain temporary. After a successful private Actions upload,
+the workflow writes a marker for the staged copy and records it in the job
+summary. Its `retention.preserved_at` points to the uploaded artifact.
 
 The `.cold/` marker covers the whole folder, including the timing history
 `.cold/verify-history.jsonl`. All of it is per-checkout and disposable. An
@@ -67,6 +79,48 @@ the marker never makes anything easier to delete than it is today.
 
 ColdCleaner reads these markers once its support ships. Until then a marker
 protects nothing.
+
+## CI evidence bundle
+
+In this private repository's `verify` workflow, each attempt that produces a
+strict receipt can upload one `coldverify-evidence-<attempt>` Actions artifact.
+GitHub retains it under the repository's artifact retention settings. The
+workflow tries to upload evidence for failed and inconclusive runs too.
+Docs-only runs produce no receipt or bundle.
+
+Download the artifact into its own directory. Paths in both JSON files are
+relative to that directory.
+
+| Path | Contents |
+| --- | --- |
+| `.cold/verify-receipt.json` | Strict receipt, including its ordered `procedure`. |
+| `.cold/verify-evidence.json` | Shared run result, including its `procedure` and the receipt digest. |
+| Paths in the receipt's `artifacts` array | Referenced repro, suite, and flow evidence at their original relative paths. |
+
+Staging checks the source hashes and revision, redacts the copy, and updates
+the hashes to describe the downloaded bytes. The workflow uses Coldverify's
+redactor and runs the existing release-check scanner over every staged path
+and file. Unreviewed findings or unreadable evidence block the upload. The two
+reviewed [synthetic demo cart screenshots](../tests/fixtures/browser-archive)
+must match their flow paths and SHA-256 hashes. The scanner approves only
+the media review finding for those exact files. Other binary artifacts block
+the bundle. The bundle records the original verdict. Use the Coldbox App check
+for trusted receipt verification.
+
+From a different checkout, download and validate the artifact with the full
+commit SHA from the workflow's checkout step. On a pull request, this is the
+merge commit.
+
+```sh
+gh run download RUN_ID --name coldverify-evidence-ATTEMPT --dir bundle
+python3 ci/evidence_bundle.py bundle WORKFLOW_COMMIT_SHA
+```
+
+A missing file, revision mismatch, or hash mismatch fails validation. A failed
+staging or upload step raises a warning in the workflow. The required
+`verify` check still reflects the verifier's exit status. The job summary
+records preservation only when the upload action succeeds and returns an
+artifact URL.
 
 ## For other products
 

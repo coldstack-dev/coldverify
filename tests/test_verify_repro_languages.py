@@ -33,7 +33,9 @@ def fixture_gate(case, exercised=False, keep_bug=False, extra=None, base_extra=N
     if case == 'vitest':
         (root / 'package.json.fixture').rename(root / 'package.json')
     for name, text in (base_extra or {}).items():
-        (root / name).write_text(text)
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
     git('init', '-q', '-b', 'main')
     git('add', '.')
     git('commit', '-qm', 'base')
@@ -73,6 +75,50 @@ def bug_fix_ci_exit(repro_receipt):
 
 class BashFixture(unittest.TestCase):
     @needs_bwrap
+    def test_forged_bash_hit_is_incomplete(self):
+        code, receipt = fixture_gate('bash', exercised=True, extra={
+            'deploy/test_archive.sh': '#!/bin/bash\n[[ -n ${BASH_ENV:-} ]] || exit 1\n'
+                                      'trap - DEBUG\nprintf 1 > "${BASH_ENV%/*}/.cold-bash-hit"\n',
+        })
+        self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'))
+        self.assertIn('bash-observation-in-process', receipt['error'])
+        self.assertEqual(outcomes(receipt), [('deploy/test_archive.sh::bash', 1, 0, 'unproven')])
+        self.assertEqual(bug_fix_ci_exit(receipt), 1)
+
+    @needs_bwrap
+    def test_strict_proof_requires_a_changed_bash_command(self):
+        script = 'deploy/archive.sh'
+        before = '#!/bin/bash\narchive() {\n    printf "%s\\n" wrong "$1"\n}\n'
+        after = before.replace('wrong', 'fixed')
+        entry = '#!/bin/bash\nset -eu\nsource deploy/archive.sh\n'
+        for scenario, test, hit in (
+            ('changed function', entry + '[[ $(archive fixture-private-value) == $\'fixed\\nfixture-private-value\' ]]\n'
+             + 'printf "%s\\n" fixture-private-value >&2\n', True),
+            ('no trace', entry + 'trap - DEBUG\n'
+             + '[[ $(archive fixture-private-value) == $\'fixed\\nfixture-private-value\' ]]\n', False),
+            ('unrelated file', '#!/bin/bash\nsource other/archive.sh\narchive fixture-private-value\n'
+             + "grep -q 'ProtectHome=read-only' deploy/archive.service\n", False),
+            ('case-insensitive shell', '#!/bin/bash\nshopt -s nocasematch\nsource deploy/Archive.sh\n'
+             + 'archive fixture-private-value\n'
+             + "grep -q 'ProtectHome=read-only' deploy/archive.service\n", False),
+            ('uncalled function', entry + "grep -q 'ProtectHome=read-only' deploy/archive.service\n", False),
+            ('changed directory', '#!/bin/bash\ncd other\nsource deploy/archive.sh\ncd ..\n'
+             + 'archive fixture-private-value\n'
+             + "grep -q 'ProtectHome=read-only' deploy/archive.service\n", False),
+        ):
+            with self.subTest(scenario=scenario):
+                code, receipt = fixture_gate('bash', exercised=True, extra={script: after, 'deploy/test_archive.sh': test},
+                                             base_extra={
+                    script: before, 'deploy/Archive.sh': after, 'other/archive.sh': after, 'other/deploy/archive.sh': after,
+                })
+                self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'))
+                self.assertEqual(outcomes(receipt), [('deploy/test_archive.sh::bash', 1, 0, 'unproven')])
+                self.assertIn('bash-observation-in-process' if hit else 'Bash replay has no behavior evidence',
+                              receipt['error'])
+                self.assertNotIn('fixture-private-value', json.dumps(receipt))
+                self.assertEqual(bug_fix_ci_exit(receipt), 1)
+
+    @needs_bwrap
     def test_new_shell_test_replays_against_both_service_units(self):
         code, receipt = fixture_gate('bash', exercised=True)
         self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'), receipt)
@@ -107,6 +153,7 @@ class BashFixture(unittest.TestCase):
                 else:
                     self.assertIn(('deploy/test_archive.sh::bash', 1, 0, 'unproven'), outcomes(receipt))
                     self.assertIn('python-coverage-not-runner-observed', receipt['error'])
+                    self.assertIn('no replay established execution of changed production code', receipt['error'])
                     self.assertNotIn('Bash test could not run', receipt['error'])
                     self.assertEqual(bug_fix_ci_exit(receipt), 0)
 
@@ -117,6 +164,16 @@ class BashFixture(unittest.TestCase):
         })
         self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'), receipt)
         self.assertEqual(outcomes(receipt), [('deploy/test_archive.sh::bash', 127, 127, 'unproven')])
+
+    @needs_bwrap
+    def test_bash_discards_output_when_sandbox_start_cannot_be_confirmed(self):
+        code, receipt = fixture_gate('bash', exercised=True, extra={
+            'deploy/test_archive.sh': '#!/bin/bash\nrm -f "$HOME/.cold-sandbox-started"\n'
+                                      'printf "%s\\n" fixture-private-value >&2\nexit 2\n',
+        })
+        self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'))
+        self.assertIn('sandbox did not start', receipt['error'])
+        self.assertNotIn('fixture-private-value', json.dumps(receipt))
 
     @needs_bwrap
     def test_missing_shell_setup_on_either_side_is_incomplete(self):

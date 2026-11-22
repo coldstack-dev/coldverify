@@ -82,6 +82,37 @@ class MergeGateExit(unittest.TestCase):
                         repro=('INCOMPLETE', 'proof does not exercise the change'))
         self.assertEqual(exit_code(mixed, True)[0], 1)
 
+    def test_a_feature_needs_a_missing_on_base_row_even_with_a_green_suite(self):
+        def feature(*rows, repro=('PASS', '1 repro tests failed on base and passed on head')):
+            tests = [{'name': f'case{index}', 'base_exit': base, 'head_exit': head, 'kind': kind}
+                     for index, (base, head, kind) in enumerate(rows)]
+            return exit_code(receipt(evidence={'opt_out_reason': None, 'tests': tests}, repro=repro), True, 'feature')
+        self.assertEqual(feature((3, 0, 'missing-on-base'))[0], 0)
+        for rows in ([(3, 0, 'unproven')], [(1, 0, 'proof')], [(1, 0, 'unproven')], [(0, 0, 'acceptance')], [],
+                     [(3, 0, 'missing-on-base'), (0, 1, 'regression')]):
+            with self.subTest(rows=rows):
+                code, output = feature(*rows)
+                self.assertEqual(code, 1)
+                self.assertIn('COLDVERIFY CI FAIL: repro of a feature', output)
+        self.assertEqual(feature((3, 0, 'missing-on-base'), repro=('FAIL', 'repro failed'))[0], 1)
+        opted = receipt(evidence={'opt_out_reason': 'needs hardware'}, repro=('INCOMPLETE', 'repro opted out: needs hardware'))
+        self.assertEqual(exit_code(opted, True, 'feature')[0], 1)
+
+    def test_a_refactor_needs_an_invariant_that_passes_on_base_and_head(self):
+        def refactor(*rows, bug_fix=False):
+            tests = [{'name': f'case{index}', 'base_exit': base, 'head_exit': head, 'kind': kind}
+                     for index, (base, head, kind) in enumerate(rows)]
+            return exit_code(receipt(evidence={'opt_out_reason': None, 'tests': tests},
+                                     repro=('INCOMPLETE', 'proof does not exercise the change')), bug_fix, 'refactor')
+        self.assertEqual(refactor((0, 0, 'acceptance'))[0], 0)
+        for rows in ([], [(0, 0, 'unchanged')], [(0, 0, 'acceptance'), (0, 1, 'regression')], [(1, 0, 'proof')]):
+            with self.subTest(rows=rows):
+                code, output = refactor(*rows)
+                self.assertEqual(code, 1)
+                self.assertIn('COLDVERIFY CI FAIL: repro of a refactor', output)
+        self.assertEqual(refactor((0, 0, 'acceptance'), bug_fix=True)[1].splitlines()[-1], 'COLDVERIFY CI FAIL: repro of a bug fix')
+        self.assertEqual(refactor((0, 0, 'acceptance'), (1, 0, 'proof'), bug_fix=True)[0], 0)
+
     def test_a_bug_fix_with_a_proof_passes(self):
         self.assertEqual(exit_code(receipt(repro=('PASS', '1 repro tests failed on base and passed on head')), True)[0], 0)
 

@@ -7,12 +7,14 @@ import io
 import json
 import os
 from pathlib import Path
+import pwd
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,16 +44,11 @@ def put(home, data):
 def job_context(home):
     marker = home / 'guest-host'
     marker.write_text('fixture-host')
-    store = cache.content_store
-
-    def private_store(path, create=False):
-        return store(home if path == '/home/runner' else path, create)
-
-    with patch.dict(os.environ, HOME='/home/runner', GITHUB_ACTIONS='true',
+    with patch.dict(os.environ, HOME=str(home), GITHUB_ACTIONS='true',
                     GITHUB_JOB='fixture', COLDBOX_GUEST='1'), \
             patch.object(verify_context, 'COLDBOX_HOST_FILE', marker), \
             patch.object(verify_policy, 'verification_policy', return_value={'linux_hosts': ['fixture-host']}), \
-            patch.object(cache, 'content_store', side_effect=private_store):
+            patch.object(pwd, 'getpwnam', return_value=SimpleNamespace(pw_dir=str(home))):
         yield
 
 
@@ -214,12 +211,14 @@ print('cross-platform import: OK')
         (repo / '.fleet').mkdir(parents=True)
         (repo / '.fleet/verify.py').write_text("import os; assert os.environ['npm_config_cache'] == 'unchanged'\n")
         subprocess.run(['git', 'init', '-q', str(repo)], check=True)
-        for guest, actions, home, job in ((None, 'true', '/home/runner', 'job'),
-                                          ('fixture-host', 'false', '/home/runner', 'job'),
+        runner_home = str(self.target)
+        for guest, actions, home, job in ((None, 'true', runner_home, 'job'),
+                                          ('fixture-host', 'false', runner_home, 'job'),
                                           ('fixture-host', 'true', str(self.source), 'job'),
-                                          ('fixture-host', 'true', '/home/runner', '')):
+                                          ('fixture-host', 'true', runner_home, '')):
             with self.subTest(guest=guest, actions=actions, home=home, job=job), \
                     patch.object(linux, 'coldbox_guest', return_value=guest), \
+                    patch.object(pwd, 'getpwnam', return_value=SimpleNamespace(pw_dir=runner_home)), \
                     patch.dict(os.environ, HOME=home, GITHUB_ACTIONS=actions, GITHUB_JOB=job,
                                RUNNER_TEMP=str(self.root), npm_config_cache='unchanged'), \
                     patch.object(cache, 'copy_content', wraps=cache.copy_content) as transfer:
@@ -241,6 +240,20 @@ assert pathlib.Path({str(original)!r}).read_bytes() == b'package'
         with patch.dict(os.environ, RUNNER_TEMP=str(self.root)), job_context(self.source):
             linux.verify(repo, local=True)
         self.assertEqual(original.read_bytes(), b'package')
+
+    def test_coldbox_seeds_from_the_runner_accounts_home(self):
+        original = put(self.source, b'package')
+        repo = self.root / 'repo'
+        observed = self.root / 'observed'
+        (repo / '.fleet').mkdir(parents=True)
+        (repo / '.fleet/verify.py').write_text(f"""from pathlib import Path
+content = Path.home() / {str(original.relative_to(self.source))!r}
+Path({str(observed)!r}).write_bytes(content.read_bytes() if content.is_file() else b'')
+""")
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        with patch.dict(os.environ, RUNNER_TEMP=str(self.root)), job_context(self.source):
+            linux.verify(repo, local=True)
+        self.assertEqual(observed.read_bytes(), b'package')
 
 
 class NpmRoundtrip(unittest.TestCase):

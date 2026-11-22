@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -242,6 +243,31 @@ grep -q 'return 2' value.py
         self.assertEqual((receipt['result'], result.returncode), ('INCOMPLETE', 2))
         self.assertIn('no-caller-token', test['base_output'])
         self.assertIn('no-caller-token', test['head_output'])
+
+    def test_the_run_prints_and_writes_a_pr_body_block_bound_to_head_tree_and_claim(self):
+        result = self.coldverify()
+        tree = subprocess.check_output(['git', '-C', str(self.repo), 'rev-parse', f'{self.head}^{{tree}}'], text=True).strip()
+        digest = hashlib.sha256(b'value() returns 2').hexdigest()
+        block = f'<!-- coldverify-receipt head={self.head} tree={tree} claim_sha256={digest} -->'
+        self.assertIn('PR body block: ' + block + '\n', result.stdout)
+        self.assertEqual((self.repo / '.cold/pr-body-block.md').read_text(), block + '\n')
+        self.assertEqual(self.receipt(result)['claim'], 'value() returns 2')
+
+    def test_an_unwritable_pr_body_block_is_incomplete(self):
+        (self.repo / '.cold/pr-body-block.md').mkdir(parents=True)
+        result = self.coldverify()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('COLDVERIFY INCOMPLETE: could not write .cold/pr-body-block.md', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn('PR body block:', result.stdout)
+
+    @needs_bwrap
+    def test_an_unwritable_pr_body_block_keeps_a_known_fail(self):
+        (self.repo / '.cold/pr-body-block.md').mkdir(parents=True)
+        self.head = self.commit('broken', {'value.py': 'def value():\n    return 3\n'})
+        result = self.coldverify()
+        self.assertIn('could not write .cold/pr-body-block.md', result.stderr)
+        self.assertEqual((self.receipt(result)['result'], result.returncode), ('FAIL', 1))
 
     @needs_bwrap
     def test_a_head_that_still_fails_is_a_fail(self):
