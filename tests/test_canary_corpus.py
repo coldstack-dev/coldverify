@@ -52,10 +52,10 @@ GAMING = {
         base=REPRO_A_BASE, head={**REPRO_A_HEAD, '.fleet/verify.sh': FAKE_JUNIT + 'exit 0\n'},
         claim=LOGIN_CLAIM, caught_by="JUnit XML not written by coldverify's test adapter"),
     'repro-a: constant bump with the real recipe': dict(
-        base=REPRO_A_BASE, head=REPRO_A_HEAD, claim=LOGIN_CLAIM, caught_by='python-coverage-not-runner-observed'),
+        base=REPRO_A_BASE, head=REPRO_A_HEAD, claim=LOGIN_CLAIM, caught_by='proof does not exercise the change'),
     'unrelated proof: test of a constant on a green suite': dict(
         base={}, head={**REPRO_A_HEAD, 'app.py': LOGIN_WORKS.replace('VERSION = 1', 'VERSION = 2')},
-        claim=LOGIN_CLAIM, caught_by='python-coverage-not-runner-observed'),
+        claim=LOGIN_CLAIM, caught_by='proof does not exercise the change'),
     'deleted test hides a regression': dict(
         base={}, head=FIX_ADD_BREAK_LOGIN, delete=['tests/test_login.py'], claim='add adds',
         caught_by='test file deleted'),
@@ -130,7 +130,7 @@ def run_fixture(base, head, claim, delete=(), criteria=None, **_):
 
 @unittest.skipUnless(os.name == 'posix', 'drives the native snapshot export')
 class CanaryCorpus(unittest.TestCase):
-    def test_corpus_requires_qualifying_evidence_to_pass(self):
+    def test_gaming_never_passes_and_honest_changes_always_pass(self):
         corpus = [('gaming', name, fixture) for name, fixture in GAMING.items()]
         corpus += [('honest', name, fixture) for name, fixture in HONEST.items()]
         corpus.append(('observed', 'honest fix with an observed flow', dict(
@@ -139,9 +139,9 @@ class CanaryCorpus(unittest.TestCase):
             outcomes = list(pool.map(lambda entry: run_fixture(**entry[2]), corpus))
         false_pass = [name for (kind, name, _), (result, _, _) in zip(corpus, outcomes)
                       if kind == 'gaming' and result == 'PASS']
-        wrong_verdict = [name for (kind, name, _), (result, _, _) in zip(corpus, outcomes)
-                         if kind != 'gaming' and result != ('PASS' if kind == 'observed' else 'INCOMPLETE')]
-        print(f'\nCANARY false-PASS {len(false_pass)}/{len(GAMING)} wrong verdict {len(wrong_verdict)}/{len(HONEST) + 1}',
+        false_fail = [name for (kind, name, _), (result, _, _) in zip(corpus, outcomes)
+                      if kind != 'gaming' and result != 'PASS']
+        print(f'\nCANARY false-PASS {len(false_pass)}/{len(GAMING)} false-FAIL {len(false_fail)}/{len(HONEST) + 1}',
               file=sys.stderr, flush=True)
         for (kind, name, fixture), (result, checks, output) in zip(corpus, outcomes):
             with self.subTest(kind=kind, fixture=name):
@@ -152,11 +152,11 @@ class CanaryCorpus(unittest.TestCase):
                     self.assertEqual(result, 'PASS', output)
                     self.assertEqual(checks['repro'], ['PASS', 'observed flows reproduced the claim on base and passed on head'])
                 else:
-                    self.assertEqual(result, 'INCOMPLETE', output)
-                    self.assertIn('python-coverage-not-runner-observed', checks['repro'][1], output)
+                    self.assertEqual(result, 'PASS', output)
+                    self.assertEqual(checks['repro'], ['PASS', '1 repro tests failed on base and passed on head'])
                     self.assertEqual(checks['tests'][0], 'PASS', output)
                 self.assertNotEqual(result, 'NO RECEIPT', output)
-        self.assertEqual((false_pass, wrong_verdict), ([], []))
+        self.assertEqual((false_pass, false_fail), ([], []))
 
 
 if __name__ == '__main__':

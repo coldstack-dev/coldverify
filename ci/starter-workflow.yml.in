@@ -28,7 +28,7 @@ jobs:
           for source in coldverify@0c088cbd91e4b59ff8768aa3ea3b9945453eef79 coldrelease@aa42a4730f3d0d65fd7a867f1c61649adf766237; do
             repo=${source%@*}
             git init -q "$repo"
-            git -C "$repo" fetch -q --depth=1 "https://github.com/TayHCode/$repo.git" "${source#*@}"
+            git -C "$repo" fetch -q --depth=1 "https://github.com/coldstack-dev/$repo.git" "${source#*@}"
             git -C "$repo" checkout -q --detach FETCH_HEAD
           done
           ln -s coldrelease release-check

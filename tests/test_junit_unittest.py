@@ -89,6 +89,21 @@ class JUnitUnittest(unittest.TestCase):
         (Path(folder) / 'helper.py').write_text('VALUE = 1\n')
         (Path(folder) / 'test_mixed.py').write_text(source)
 
+    def test_fixture_id_does_not_hide_test_outcomes(self):
+        source = ('import unittest\nclass WithID(unittest.TestCase):\n'
+                  '    def id(self):\n        return "custom." + self._testMethodName\n'
+                  '    def setUp(self):\n        self.id = "fixture"\n'
+                  '    def test_a(self):\n        pass\n'
+                  '    def test_b(self):\n        self.fail("expected failure")\n')
+        with tempfile.TemporaryDirectory() as folder:
+            self.suite(folder, source)
+            junit = Path(folder) / 'junit'
+            result = run(folder, 'discover', junit=junit)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('Ran 2 tests', result.stderr)
+            self.assertEqual(verify_trace.junit_totals(junit, KEY),
+                             {'tests': 2, 'failures': 1, 'errors': 0, 'skipped': 0, 'unreadable': [], 'unsigned': []})
+
     def test_report_records_each_outcome_and_the_exit_code_matches_unittest(self):
         with tempfile.TemporaryDirectory() as folder:
             self.suite(folder, MIXED)

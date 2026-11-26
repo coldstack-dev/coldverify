@@ -965,7 +965,7 @@ def receipt_mismatch(root, receipt, check, checkout, tree, pull, claim):
     if not isinstance(suite, dict) or (suite.get('result'), suite.get('head'), suite.get('tree')) != ('PASS', checkout, tree):
         return 'suite commit or tree differs from the current checkout'
     recorded_claim = receipt.get('claim')
-    if not isinstance(recorded_claim, str) or claim_digest(recorded_claim) != claim_digest(claim):
+    if not isinstance(recorded_claim, str) or recorded_claim.replace('\r\n', '\n') != claim.replace('\r\n', '\n'):
         return 'receipt claim differs from the current claim'
     return None
 
@@ -1220,8 +1220,9 @@ def ci_exit(receipt, bug_fix, claim_type=None):
             fails_then_passes |= (base, head) == wanted and (claim_type != 'feature' or test.get('kind') == 'missing-on-base')
             invariant |= (base, head) == (0, 0) and test.get('kind') == 'acceptance'
     regressed = any(test.get('kind') == 'regression' for test in tests)
-    fails_then_passes, invariant = fails_then_passes and not regressed, invariant and not regressed
     repro = (checks.get('repro') or ('INCOMPLETE',))[0]
+    unrepeated = repro != 'PASS' and any(test.get('kind') in ('flaky', 'unconfirmed') for test in tests)
+    fails_then_passes, invariant = fails_then_passes and not regressed and not unrepeated, invariant and not regressed
     incomplete_allowed = (repro == 'INCOMPLETE' and not bash_unavailable
                           and (evidence.get('opt_out_reason') or fails_then_passes))
     if claim_type == 'feature' and (bash_unavailable or repro == 'FAIL' or not fails_then_passes):

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Replay changed tests on the PR base and head to evaluate proof."""
 import ast
+import base64
 import contextlib
+import hashlib
+import hmac
 import importlib
 import importlib.util
 import inspect
@@ -11,6 +14,7 @@ import logging
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -18,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from functools import partial
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -26,6 +31,10 @@ CASE_TIMEOUT = 300
 OUTPUT_LIMIT = 1000
 NO_TEST_CASES = 'no new or changed test cases found, so nothing reproduces the claim'
 BASH_COMMAND = ('bash', '--')
+PYTHON_SHEBANG = re.compile(rb'#![^\r\n]*python')
+SPARE_MONITORING_TOOLS = (4, 3)
+TRACE_LIMIT = 16 << 20
+BASH_SHEBANG = re.compile(rb'#![ \t]*(?:(?:/usr)?/bin/bash(?:[ \t]+[^\r\n]*)?|/usr/bin/env[ \t]+(?:-S[ \t]+)?bash(?:[ \t]+[^\r\n]*)?)[ \t]*\r?')
 TEST_PATH = re.compile(r'(^|/)(tests?|__tests__)/|(^|/)(?:test[_-]|.*[._-](?:test|spec)\.)', re.IGNORECASE)
 
 LOG = logging.getLogger(__name__)
@@ -338,7 +347,7 @@ def run_case(path, name):
         return missing_on_base([error])
 
 
-def changed_lines(root, fork, head, paths):
+def changed_lines(root, fork, head, paths, deletions=True):
     changes = {}
     for path, old_path in paths.items():
         diff = git(root, 'diff', '-U0', '--no-ext-diff', '--find-renames', fork, head, '--', old_path, path).decode('utf-8', 'replace')
@@ -348,46 +357,88 @@ def changed_lines(root, fork, head, paths):
             continue
         for match in re.finditer(r'(?m)^@@ -\S+ \+(\d+)(?:,(\d+))? @@', diff):
             start, count = int(match[1]), int(match[2] or 1)
-            changes.setdefault(path, []).extend(range(start, start + count) if count else (start, start + 1))
+            if count or deletions:
+                changes.setdefault(path, []).extend(range(start, start + count) if count else (start, start + 1))
     return changes
 
 
-SITECUSTOMIZE = """import importlib.util, json, os
-_trace = os.environ.get('COLD_REPRO_TRACE')
-if _trace:
-    _module, _changes, _hits, _root = json.loads(_trace)
-    _spec = importlib.util.spec_from_file_location('_cold_repro_trace', _module)
-    _repro = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(_repro)
-    _repro.trace_changes(_changes, _hits, _root)
-import sys
-_here = os.path.dirname(os.path.abspath(__file__))
-sys.path[:] = [item for item in sys.path if os.path.abspath(item or '.') != _here]
-del sys.modules['sitecustomize']
-try:
-    import sitecustomize
-except ImportError:
-    pass
-"""
+def python_sources(root, fork, head, paths):
+    sources = {}
+    for path, lines in changed_lines(root, fork, head, paths, deletions=False).items():
+        if git(root, 'ls-tree', head, '--', path).split(b' ', 1)[0] not in (b'100644', b'100755'):
+            continue
+        blob = git(root, 'show', f'{head}:{path}')
+        if path.endswith('.py') or PYTHON_SHEBANG.match(blob):
+            sources[path] = {'blob': base64.b64encode(blob).decode('ascii'), 'lines': sorted(set(lines))}
+    return sources
 
 
-def trace_changes(changes_file, hits_file, root):
-    import threading
-    changes = {rel: set(lines) for rel, lines in json.loads(Path(changes_file).read_text(encoding='utf-8')).items()}
-    root = Path(root).resolve()
-    known = {}
-    hit = False
+def trace_signature(key, payload):
+    return hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
 
-    def changed(filename):
-        if filename not in known:
-            resolved = Path(filename).resolve()
-            rel = resolved.relative_to(root).as_posix() if resolved.is_relative_to(root) else None
-            if rel is None and '/site-packages/' in resolved.as_posix():
-                tail = resolved.as_posix().split('/site-packages/', 1)[1]
-                rel = next((item for item in changes if (item == tail or item.endswith('/' + tail))
-                            and (root / item).is_file() and (root / item).read_bytes() == resolved.read_bytes()), None)
-            known[filename] = rel if rel in changes else None
-        return known[filename]
+
+def function_codes(code):
+    pending = [code]
+    while pending:
+        code = pending.pop()
+        if code.co_flags & inspect.CO_OPTIMIZED:
+            yield code
+        pending.extend(const for const in code.co_consts if inspect.iscode(const))
+
+
+def observe_changes(sources, root):
+    monitoring = sys.monitoring
+    tool = next((tool for tool in SPARE_MONITORING_TOOLS if monitoring.get_tool(tool) is None), None)
+    if tool is None:
+        raise RuntimeError('no spare sys.monitoring tool id')
+    pinned = {}
+    wanted = {}
+    traceable = set()
+    bound = {}
+    ran = set()
+    for rel, source in sources.items():
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                module = compile(base64.b64decode(source['blob']), rel, 'exec', dont_inherit=True)
+        except (SyntaxError, ValueError, RecursionError, MemoryError, OverflowError):
+            continue
+        wanted[rel] = set(source['lines'])
+        for code in function_codes(module):
+            pinned.setdefault((code.co_name, code.co_firstlineno), []).append((rel, code))
+            lines = {line for _, _, line in code.co_lines()} - {code.co_firstlineno}
+            traceable.update((rel, line) for line in lines & wanted[rel])
+
+    def sentinel():
+        ok = True
+        return ok
+
+    sentinel_code = sentinel.__code__
+    sentinel_line = next(num for _, _, num in sentinel_code.co_lines()
+                         if num is not None and num != sentinel_code.co_firstlineno)
+    sentinel_state = [False, False, False]
+    tampered = [False]
+    mutators = ('free_tool_id', 'use_tool_id', 'set_events', 'set_local_events', 'register_callback')
+    originals = {name: getattr(monitoring, name) for name in mutators}
+    orig_free = originals['free_tool_id']
+    orig_use = originals['use_tool_id']
+    orig_set_events = originals['set_events']
+    orig_set_local = originals['set_local_events']
+    orig_register = originals['register_callback']
+
+    def guard(orig):
+        def wrapped(*args, **kwargs):
+            if (args[0] if args else kwargs.get('tool_id')) == tool:
+                tampered[0] = True
+            return orig(*args, **kwargs)
+        return wrapped
+
+    guards = {name: guard(orig) for name, orig in originals.items()}
+
+    def same_file(filename, rel):
+        resolved = Path(os.path.realpath(filename))
+        tail = resolved.as_posix().partition('/site-packages/')[2]
+        return resolved == root / rel or bool(tail) and (rel == tail or rel.endswith('/' + tail))
 
     def importing(frame):
         while frame is not None:
@@ -396,35 +447,182 @@ def trace_changes(changes_file, hits_file, root):
             frame = frame.f_back
         return False
 
-    def local(frame, event, arg):
-        nonlocal hit
-        source = changed(frame.f_code.co_filename)
-        line = frame.f_lineno
-        if not hit and event in ('call', 'line') and line in changes[source] and not importing(frame):
-            hit = True
-            Path(hits_file).write_text(json.dumps([source, line]), encoding='utf-8')
-        return None if hit else local
-
-    def tracer(frame, event, arg):
-        if hit or not frame.f_code.co_flags & inspect.CO_OPTIMIZED or not changed(frame.f_code.co_filename):
+    def started(code, offset):
+        if monitoring.get_tool(tool) != 'coldverify':
+            tampered[0] = True
+            return monitoring.DISABLE
+        if code is sentinel_code:
+            if sentinel_state[0]:
+                sentinel_state[1] = True
+                orig_set_local(tool, code, monitoring.events.LINE)
             return None
-        return local(frame, event, arg)
+        rel = next((rel for rel, reference in pinned.get((code.co_name, code.co_firstlineno), ())
+                    if code == reference and same_file(code.co_filename, rel)), None)
+        if rel is not None:
+            bound[id(code)] = (code, rel)
+            orig_set_local(tool, code, monitoring.events.LINE)
+        return monitoring.DISABLE
 
-    threading.settrace(tracer)
-    sys.settrace(tracer)
+    def line(code, number):
+        if monitoring.get_tool(tool) != 'coldverify':
+            tampered[0] = True
+            return monitoring.DISABLE
+        if code is sentinel_code:
+            if sentinel_state[0] and number == sentinel_line:
+                sentinel_state[2] = True
+            return monitoring.DISABLE
+        rel = bound.get(id(code), (None, None))[1]
+        if number == code.co_firstlineno or number not in wanted.get(rel, ()):
+            return monitoring.DISABLE
+        frame = sys._getframe(1)
+        if frame.f_code is not code or importing(frame):
+            return None
+        ran.add((rel, number))
+        return monitoring.DISABLE
+
+    def verify_integrity():
+        try:
+            if tampered[0] or monitoring.get_tool(tool) != 'coldverify':
+                return False
+            if not all(getattr(monitoring, name, None) is fn for name, fn in guards.items()):
+                return False
+            if not (monitoring.get_events(tool) & monitoring.events.PY_START):
+                return False
+            if any(not (monitoring.get_local_events(tool, code) & monitoring.events.LINE)
+                   for code, _ in bound.values()):
+                return False
+            sentinel_state[:] = [True, False, False]
+            try:
+                sentinel()
+            finally:
+                sentinel_state[0] = False
+            return (not tampered[0] and sentinel_state[1] and sentinel_state[2]
+                    and all(getattr(monitoring, name, None) is fn for name, fn in guards.items())
+                    and monitoring.get_tool(tool) == 'coldverify'
+                    and bool(monitoring.get_events(tool) & monitoring.events.PY_START)
+                    and bool(monitoring.get_local_events(tool, sentinel_code) & monitoring.events.LINE))
+        except Exception:
+            return False
+        finally:
+            for name, orig in originals.items():
+                try:
+                    setattr(monitoring, name, orig)
+                except Exception:
+                    pass
+            if monitoring.get_tool(tool) == 'coldverify':
+                try:
+                    orig_set_events(tool, 0)
+                    orig_register(tool, monitoring.events.PY_START, None)
+                    orig_register(tool, monitoring.events.LINE, None)
+                    orig_free(tool)
+                except Exception:
+                    pass
+
+    orig_use(tool, 'coldverify')
+    orig_register(tool, monitoring.events.PY_START, started)
+    orig_register(tool, monitoring.events.LINE, line)
+    orig_set_events(tool, monitoring.events.PY_START)
+    for name, fn in guards.items():
+        setattr(monitoring, name, fn)
+    return ran, traceable, verify_integrity
 
 
-def run_traced_case(path, name, changes_file, hits_file):
-    hooks = Path(hits_file).with_suffix('.hooks')
-    hooks.mkdir()
-    (hooks / 'sitecustomize.py').write_text(SITECUSTOMIZE, encoding='utf-8')
-    os.environ['COLD_REPRO_TRACE'] = json.dumps([str(Path(__file__).resolve()), str(changes_file), str(hits_file), str(Path.cwd().resolve())])
-    os.environ['PYTHONPATH'] = os.pathsep.join(filter(None, [str(hooks), os.environ.get('PYTHONPATH')]))
-    trace_changes(changes_file, hits_file, Path.cwd())
+def run_traced_case(path, name, request_file, report_target):
+    request = Path(request_file)
+    is_fd = report_target.startswith('fd:')
+    write_fd = None
+    observed = None
     try:
-        return run_case(path, name)
-    finally:
-        sys.settrace(None)
+        if is_fd:
+            write_fd = int(report_target[3:])
+            os.set_inheritable(write_fd, False)
+        sources = json.loads(request.read_text(encoding='utf-8'))['sources']
+        request.unlink()
+        observed = observe_changes(sources, Path.cwd().resolve())
+        del sources
+    except Exception:
+        LOG.exception('Could not observe changed lines')
+    if request.exists():
+        if write_fd is not None:
+            try:
+                os.close(write_fd)
+            except OSError:
+                pass
+        return 2
+    code = run_case(path, name)
+    if observed is not None:
+        ran, traceable, verify_integrity = observed
+        if verify_integrity():
+            hits = set(ran)
+            payload = json.dumps({'ran': sorted(hits), 'missed': sorted(traceable - hits), 'integrity': True})
+        else:
+            payload = json.dumps({'ran': [], 'missed': [], 'integrity': False})
+        try:
+            if is_fd:
+                if write_fd is not None:
+                    with os.fdopen(write_fd, 'wb') as stream:
+                        write_fd = None
+                        stream.write(payload.encode('utf-8'))
+            else:
+                Path(report_target).write_text(payload, encoding='utf-8')
+        except OSError:
+            LOG.exception('Could not write the trace report')
+    if write_fd is not None:
+        try:
+            os.close(write_fd)
+        except OSError:
+            pass
+    return code
+
+
+def valid_trace(trace, sources):
+    if (not isinstance(trace, dict) or trace.get('integrity') is not True
+            or not isinstance(trace.get('ran'), list) or not isinstance(trace.get('missed'), list)):
+        return False
+    return not any(
+        not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str)
+        or type(item[1]) is not int or item[1] not in sources.get(item[0], {}).get('lines', ())
+        for item in trace['ran'] + trace['missed']
+    )
+
+
+def sign_trace(raw, key, sources, report):
+    try:
+        if not raw or len(raw) > TRACE_LIMIT:
+            return None
+        trace = json.loads(raw.decode('utf-8'))
+        if not valid_trace(trace, sources):
+            return None
+        canonical = json.dumps({'ran': trace['ran'], 'missed': trace['missed'], 'integrity': True})
+        signed = trace_signature(key, canonical) + '\n' + canonical
+        if len(signed.encode('utf-8')) > TRACE_LIMIT:
+            return None
+        report.write_text(signed, encoding='utf-8')
+        return read_trace(report, key, sources)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def read_trace(report, key, sources):
+    try:
+        if report.is_symlink() or not report.is_file() or report.stat().st_size > TRACE_LIMIT:
+            return None
+        signature, _, payload = report.read_text(encoding='utf-8').partition('\n')
+        if not hmac.compare_digest(signature, trace_signature(key, payload)):
+            return None
+        trace = json.loads(payload)
+        return trace if valid_trace(trace, sources) else None
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def untraced_reason(trace):
+    if trace is None:
+        return 'the Python replay returned no signed trace report (python-coverage-not-runner-observed)'
+    missed = [f'{path}:{line}' for path, line in trace['missed']]
+    listed = ', '.join(missed[:10]) + (f' and {len(missed) - 10} more' if len(missed) > 10 else '')
+    return ('proof does not exercise the change: the test ran no changed Python line inside a function in its own process'
+            + (f' (not run: {listed})' if missed else ''))
 
 
 NODE_TEST_SUFFIXES = {'.js', '.mjs', '.cjs'}
@@ -954,6 +1152,290 @@ def javascript_hit(run, runner, name, command, project, checkout, env, report, c
     return istanbul_changed_line(coverage / 'coverage-final.json', control / 'coverage-final.json', checkout, changes)
 
 
+def is_bash_script(root, revision, path):
+    entry = git(root, 'ls-tree', revision, '--', path)
+    if not entry or entry.split(b' ', 1)[0] not in (b'100644', b'100755'):
+        return False
+    raw = git(root, 'show', f'{revision}:{path}')
+    if b'\0' in raw:
+        return False
+    first = raw.split(b'\n', 1)[0]
+    if first.startswith(b'#!'):
+        return bool(BASH_SHEBANG.fullmatch(first))
+    return Path(path).suffix == '.sh'
+
+
+def bash_only_production(root, fork, head, production, test_roots):
+    if not production:
+        return False
+    deleted = [p for p in git(root, 'diff', '--name-only', '--diff-filter=D', '-z', fork, head).decode('utf-8', 'replace').split('\0') if p]
+    deleted_production = [p for p in deleted if not TEST_PATH.search(p) and not any(Path(p).is_relative_to(r) for r in test_roots)]
+    typechanged = [p for p in git(root, 'diff', '--name-only', '--diff-filter=T', '-z', fork, head).decode('utf-8', 'replace').split('\0') if p]
+    if any(not TEST_PATH.search(p) and not any(Path(p).is_relative_to(r) for r in test_roots) for p in typechanged):
+        return False
+    return (all(is_bash_script(root, head, p) for p in production)
+            and all(is_bash_script(root, fork, p) for p in deleted_production))
+
+
+def bash_strip_comment(line):
+    quote = None
+    escaped = False
+    for index, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            continue
+        if ch == '\\':
+            escaped = True
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == '#' and (index == 0 or line[index - 1] in ' \t;|&()'):
+            return line[:index].strip()
+    return line.strip()
+
+
+def bash_heredoc_delims(code):
+    delims = []
+    quote = None
+    escaped = False
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == '\\':
+            escaped = True
+            i += 1
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if code[i:i + 2] == '<<' and code[i:i + 3] != '<<<':
+            i += 2
+            strip_tabs = i < n and code[i] == '-'
+            if strip_tabs:
+                i += 1
+            while i < n and code[i] in ' \t':
+                i += 1
+            delim = []
+            dquote = None
+            desc = False
+            while i < n:
+                c = code[i]
+                if desc:
+                    delim.append(c)
+                    desc = False
+                    i += 1
+                elif dquote:
+                    if c == dquote:
+                        dquote = None
+                    elif dquote == '"' and c == '\\' and i + 1 < n:
+                        i += 1
+                        delim.append(code[i])
+                    else:
+                        delim.append(c)
+                    i += 1
+                elif c in ("'", '"'):
+                    dquote = c
+                    i += 1
+                elif c == '\\':
+                    desc = True
+                    i += 1
+                elif c in ' \t;&|()<>':
+                    break
+                else:
+                    delim.append(c)
+                    i += 1
+            if delim:
+                delims.append((''.join(delim), strip_tabs))
+            continue
+        i += 1
+    return delims
+
+
+def bash_line_continues(code):
+    count = 0
+    for ch in reversed(code):
+        if ch == '\\':
+            count += 1
+        else:
+            break
+    return count % 2 == 1
+
+
+def bash_code_lines(source):
+    code_lines = []
+    owner_lines = []
+    heredocs = []
+    continuation_owner = None
+    for index, raw in enumerate(source.splitlines(), 1):
+        if heredocs:
+            delim, strip_tabs, owner = heredocs[0]
+            check = raw.lstrip('\t') if strip_tabs else raw
+            code_lines.append(raw)
+            owner_lines.append(owner)
+            if check == delim:
+                heredocs.pop(0)
+            continue
+        code = bash_strip_comment(raw)
+        owner = continuation_owner or index
+        code_lines.append(code)
+        owner_lines.append(owner)
+        for delim, strip_tabs in bash_heredoc_delims(code):
+            heredocs.append((delim, strip_tabs, owner))
+        continuation_owner = owner if code and bash_line_continues(code) else None
+    return code_lines, owner_lines
+
+
+def bash_changed_lines(root, fork, head, paths):
+    changes = {}
+    for path, old_path in paths.items():
+        diff = git(root, 'diff', '-U0', '--no-ext-diff', '--find-renames', fork, head, '--', old_path, path).decode('utf-8', 'replace')
+        hunks = list(re.finditer(r'(?m)^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', diff))
+        if not hunks:
+            continue
+        before_code = bash_code_lines(git(root, 'show', f'{fork}:{old_path}').decode('utf-8', 'replace'))[0] if any(match[2] != '0' for match in hunks) else []
+        after_code, after_owner = bash_code_lines(git(root, 'show', f'{head}:{path}').decode('utf-8', 'replace'))
+        lines = set()
+        for match in hunks:
+            old_start, old_count, start, count = (int(value or 1) for value in match.groups())
+            removed = [line for line in before_code[old_start - 1:old_start - 1 + old_count] if line] if old_count else []
+            added = [line for line in after_code[start - 1:start - 1 + count] if line] if count else []
+            if removed == added:
+                continue
+            hunk_lines = {after_owner[line - 1] for line in range(start, min(start + count, len(after_code) + 1)) if after_code[line - 1]} if count else set()
+            if hunk_lines:
+                lines |= hunk_lines
+            else:
+                for probe in range(min(start, len(after_code)), 0, -1):
+                    if after_code[probe - 1]:
+                        lines.add(after_owner[probe - 1])
+                        break
+                for probe in range(max(1, start + count), len(after_code) + 1):
+                    if after_code[probe - 1]:
+                        lines.add(after_owner[probe - 1])
+                        break
+        if lines:
+            changes[path] = sorted(lines)
+    return changes
+
+
+def observe_bash_head(root, checkout, command, env, scratch, changes, *, readable=(), discard_output=False):
+    bash = shutil.which('bash', path=env.get('PATH'))
+    if bash is None:
+        raise NoRepro('Bash is required to observe Bash changes')
+    if root is None:
+        raise NoRepro('a Linux sandbox is required to observe Bash changes')
+    checkout = checkout.resolve()
+    sources = {}
+    for relative, lines in (changes or {}).items():
+        source = checkout / relative
+        if source.is_file() and source.resolve() == source and lines:
+            sources[source] = lines
+    if not sources:
+        return False
+    with tempfile.TemporaryDirectory(prefix='cold-bash-obs-', dir=scratch) as obs_tmp:
+        obs = Path(obs_tmp).resolve()
+        obs_home = obs / 'home'
+        obs_home.mkdir()
+        token = secrets.token_hex(16)
+        marker = obs / f'hit-{secrets.token_hex(16)}'
+        marker.write_text('', encoding='ascii')
+        startup = obs / 'env.sh'
+        mark = f'builtin printf {shlex.quote(token)} >| {shlex.quote(str(marker))} || :'
+        init_targets = '\n'.join(
+            f'if [[ "$0" -ef {shlex.quote(str(source))} ]]; then\n'
+            f'    __coldverify_script=$0\n'
+            f'    __coldverify_target={shlex.quote(str(source))}\n'
+            'fi'
+            for source in sources
+        )
+        probes = '\n'.join(
+            f'    if builtin test "$1" = {shlex.quote(str(source))}; then\n'
+            f'        case "$2" in {"|".join(map(str, lines))}) {mark} ;; esac\n'
+            '        builtin return 0\n'
+            '    fi'
+            for source, lines in sources.items()
+        )
+        startup.write_text(f"""__coldverify_at_root=1
+__coldverify_script=""
+__coldverify_target=""
+{init_targets}
+__coldverify_observe() {{
+    if ! [[ . -ef {shlex.quote(str(checkout))} ]]; then
+        __coldverify_at_root=0
+    fi
+    if builtin test -n "${{__coldverify_target-}}" && builtin test "$1" = "${{__coldverify_script-}}"; then
+        set -- "$__coldverify_target" "$2"
+    else
+        case "$1" in
+            '') builtin return 0 ;;
+            /*) ;;
+            *) builtin test "${{__coldverify_at_root-}}" = 1 || builtin return 0
+               set -- {shlex.quote(str(checkout))}/"${{1#./}}" "$2" ;;
+        esac
+    fi
+{probes}
+    builtin return 0
+}}
+set -T
+trap '__coldverify_observe "${{BASH_SOURCE[0]-}}" "$LINENO"' DEBUG
+""", encoding='utf-8')
+        obs_env = dict(env)
+        for key in ('HOME', 'USERPROFILE', 'TEMP', 'TMP', 'TMPDIR',
+                    'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME'):
+            if key in obs_env:
+                obs_env[key] = str(obs_home)
+        real_bash = os.path.realpath(bash)
+        real_sh = os.path.realpath('/bin/sh') if Path('/bin/sh').exists() else ''
+        ro_binds = []
+        if real_sh and real_sh != real_bash:
+            real_mount = obs / 'real-bash'
+            real_mount.touch()
+            wrapper = obs / 'bash-wrapper'
+            wrapper.write_text(
+                f'#!/bin/sh\nexport BASH_ENV={shlex.quote(str(startup))}\nexec {shlex.quote(str(real_mount))} "$@"\n',
+                encoding='utf-8',
+            )
+            wrapper.chmod(0o755)
+            targets = list(dict.fromkeys(
+                os.path.realpath(candidate) for candidate in (real_bash, '/bin/bash', '/usr/bin/bash')
+                if Path(candidate).exists() and os.path.realpath(candidate) != real_sh
+            ))
+            ro_binds.append((real_bash, real_mount))
+            for target in targets:
+                ro_binds.append((wrapper, target))
+        else:
+            obs_env['BASH_ENV'] = str(startup)
+        prefix = sandbox(root, (checkout, obs_home, marker), False,
+                         optional_readable=readable, pinned=(startup, *sources), ro_binds=ro_binds)
+        code = run_sandboxed(prefix, command, checkout, obs_env, discard_output=discard_output)
+        return bool(code == 0 and marker.is_file() and not marker.is_symlink()
+                    and marker.read_text(encoding='ascii', errors='replace') == token)
+
+
 def run_bash(root, checkout, path, env, scratch, outputs, changes):
     if shutil.which('bash', path=env.get('PATH')) is None:
         raise NoRepro(f'Bash is required to replay {path}')
@@ -1120,12 +1602,21 @@ def run_foreign(runner, checkout, path, name, env, scratch, label, outputs, sand
     return result, command, hits
 
 
-def run_test(command, directory, env, capture=None, limit=1 << 20, output=subprocess.DEVNULL, errors=subprocess.DEVNULL):
+def run_test(command, directory, env, capture=None, limit=1 << 20, output=subprocess.DEVNULL, errors=subprocess.DEVNULL,
+             *, trace_pipe=None, trace_out=None):
     options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
+    if trace_pipe is not None:
+        options['pass_fds'] = (trace_pipe[1],)
     piped = capture is not None
-    process = subprocess.Popen(command, cwd=directory, env=env, stdout=subprocess.PIPE if piped else output,
-                               stderr=subprocess.STDOUT if piped else errors, **options)
+    try:
+        process = subprocess.Popen(command, cwd=directory, env=env, stdout=subprocess.PIPE if piped else output,
+                                   stderr=subprocess.STDOUT if piped else errors, **options)
+    finally:
+        if trace_pipe is not None and trace_pipe[1] is not None:
+            os.close(trace_pipe[1])
+            trace_pipe[1] = None
     head, tail, seen, key = bytearray(), bytearray(), [0], [b'', False]
+    trace_buf = bytearray()
 
     def drain():
         with process.stdout as stream:
@@ -1138,10 +1629,26 @@ def run_test(command, directory, env, capture=None, limit=1 << 20, output=subpro
                 tail.extend(block[room:])
                 del tail[:-limit]
 
-    if piped:
+    def drain_trace():
+        fd = trace_pipe[0]
+        trace_pipe[0] = None
+        try:
+            while block := os.read(fd, 65536):
+                room = max(0, TRACE_LIMIT + 1 - len(trace_buf))
+                if room:
+                    trace_buf.extend(block[:room])
+        finally:
+            os.close(fd)
+
+    if piped or (trace_pipe is not None and trace_pipe[0] is not None):
         import threading
+    if piped:
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
+    trace_reader = None
+    if trace_pipe is not None and trace_pipe[0] is not None:
+        trace_reader = threading.Thread(target=drain_trace, daemon=True)
+        trace_reader.start()
     try:
         code = process.wait(timeout=CASE_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -1163,46 +1670,63 @@ def run_test(command, directory, env, capture=None, limit=1 << 20, output=subpro
     if piped:
         reader.join(5)
         capture.append(output_excerpt(bytes(head), bytes(tail), seen[0] > len(head) + len(tail), key[1]))
+    if trace_reader is not None:
+        trace_reader.join(5)
+        if trace_out is not None:
+            trace_out.append(bytes(trace_buf))
     return code
 
 
-def sandbox(root, writable, network, readable=(), *, optional_readable=(), pinned=()):
+def sandbox(root, writable, network, readable=(), *, optional_readable=(), pinned=(), ro_binds=(), writable_tmp=True):
     bwrap = shutil.which('bwrap')
     if bwrap is None:
         raise NoRepro('bubblewrap (bwrap) is not installed, and the test command never runs unsandboxed')
     root = Path(root).resolve()
     common = Path(git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip())
-    hidden = ['/run', '/tmp', '/var', '/home', '/root', '/srv', '/mnt', '/media', str(root)]
+    tmp = Path('/tmp')
+    hidden = ['/run', '/var', '/home', '/root', '/srv', '/mnt', '/media', str(root)]
+    resolver = os.path.realpath('/etc/resolv.conf')
+    binds = [('--ro-bind-try', resolver), ('--ro-bind', common)]
+    binds.extend(('--ro-bind', path) for path in readable)
+    binds.extend(('--ro-bind-try', path) for path in dict.fromkeys(map(Path, optional_readable))
+                 if any(path.is_relative_to(folder) for folder in (tmp, *hidden)))
+    binds.extend(('--bind', path) for path in writable)
+    binds.extend(('--ro-bind', path) for path in pinned)
     command = [bwrap, '--die-with-parent', '--new-session', '--unshare-all', *(['--share-net'] if network else []),
                '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc']
+    if writable_tmp:
+        destinations = {Path(path) for _, path in binds} | {Path(dst) for _, dst in ro_binds} | {root}
+        if any(path.resolve() == tmp for path in destinations):
+            raise NoRepro('a replay mount would replace or expose the host /tmp')
+        # Keep the synthetic parents of nested mounts from being renamed in writable /tmp.
+        parents = {parent for path in destinations for parent in path.parents if parent.parent == tmp}
+        hidden = [*map(str, sorted(parents - destinations)), *hidden]
+        command += ['--size', str(64 * 1024 * 1024), '--tmpfs', str(tmp)]
+    else:
+        hidden.insert(0, str(tmp))
     for path in hidden:
         command += ['--tmpfs', path]
-    resolver = os.path.realpath('/etc/resolv.conf')
-    command += ['--ro-bind-try', resolver, resolver, '--ro-bind', str(common), str(common)]
-    for path in readable:
-        command += ['--ro-bind', str(path), str(path)]
-    for path in dict.fromkeys(map(Path, optional_readable)):
-        if any(path.is_relative_to(folder) for folder in hidden):
-            command += ['--ro-bind-try', str(path), str(path)]
-    for path in writable:
-        command += ['--bind', str(path), str(path)]
-    for path in pinned:
-        command += ['--ro-bind', str(path), str(path)]
+    for option, path in binds:
+        command += [option, str(path), str(path)]
+    for src, dst in ro_binds:
+        command += ['--ro-bind', str(src), str(dst)]
     for path in reversed(hidden):
         command += ['--remount-ro', path]
     return command + ['--']
 
 
-def run_sandboxed(prefix, command, checkout, env, capture=None, output=None, *, discard_output=False):
+def run_sandboxed(prefix, command, checkout, env, capture=None, output=None, *,
+                  discard_output=False, trace_pipe=None, trace_out=None):
     marker = Path(env['HOME']) / '.cold-sandbox-started'
     marker.unlink(missing_ok=True)
     argv = [*prefix, '/bin/sh', '-c', ': > "$0" && exec "$@" </dev/null', str(marker), *command]
     captured = [] if capture is None else capture
+    trace_kwargs = {'trace_pipe': trace_pipe, 'trace_out': trace_out} if trace_pipe is not None else {}
     try:
         if output is None:
-            code = run_test(argv, checkout, env, capture=None if discard_output else captured)
+            code = run_test(argv, checkout, env, capture=None if discard_output else captured, **trace_kwargs)
         else:
-            code = run_test(argv, checkout, env, output=output, errors=subprocess.STDOUT)
+            code = run_test(argv, checkout, env, output=output, errors=subprocess.STDOUT, **trace_kwargs)
     except OSError as error:
         raise NoRepro('the sandbox could not start: ' + excerpt(error)) from error
     if not marker.is_file():
@@ -1214,9 +1738,11 @@ def run_sandboxed(prefix, command, checkout, env, capture=None, output=None, *, 
     return code
 
 
-def isolated_test(root, writable, command, checkout, env, capture=None, output=None, *, readable=(), network=False):
+def isolated_test(root, writable, command, checkout, env, capture=None, output=None, *,
+                  readable=(), network=False, trace_pipe=None, trace_out=None):
     prefix = sandbox(root, writable, network, optional_readable=readable)
-    return run_sandboxed(prefix, command, checkout, env, capture, output)
+    return run_sandboxed(prefix, command, checkout, env, capture, output,
+                         trace_pipe=trace_pipe, trace_out=trace_out)
 
 
 def output_excerpt(head, tail, gap, open_key=False):
@@ -1380,6 +1906,40 @@ def unsupported_test(path):
     return bool(entry or pascal or jest or rust or java)
 
 
+def overlay_head_tests(root, head, base_dir, paths):
+    for path in paths:
+        destination = base_dir / path
+        for parent in destination.relative_to(base_dir).parents:
+            if (base_dir / parent).is_symlink():
+                raise RuntimeError('test file has a symlinked parent: ' + path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.is_symlink():
+            destination.unlink()
+        mode = git(root, 'ls-tree', head, '--', path).split(b' ', 1)[0]
+        contents = git(root, 'show', f'{head}:{path}')
+        if mode == b'120000':
+            target = os.fsdecode(contents)
+            if not (destination.parent / target).resolve().is_relative_to(base_dir.resolve()):
+                raise RuntimeError('test symlink escapes the base worktree: ' + path)
+            destination.symlink_to(target)
+        elif mode in (b'100644', b'100755'):
+            destination.write_bytes(contents)
+            if mode == b'100755':
+                destination.chmod(destination.stat().st_mode | 0o111)
+        else:
+            raise RuntimeError('unsupported test file mode: ' + path)
+
+
+def copy_vitest_modules(root, checkout, path):
+    package = nearest(lambda marker: (checkout / marker).is_file(), path, 'package.json')
+    if (checkout / package / 'node_modules').exists():
+        return
+    try:
+        shutil.copytree(root / package / 'node_modules', checkout / package / 'node_modules', symlinks=True)
+    except OSError as error:
+        raise NoRepro(f'could not copy prepared Vitest dependencies for {path}: {excerpt(error)}') from error
+
+
 def gate(root, force=False, reason=None, details=None, exercised=False, *, local=True):
     from verify_context import host_name
     root = Path(root).resolve()
@@ -1388,6 +1948,7 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
     sandbox_root = root if isolated else None
     evidence = root / '.cold/verify-repro.json'
     report = {'result': 'FAIL', 'tests': [], 'base': None, 'head': None, 'host': host_name(), 'platform': platform.system().lower(), 'opt_out_reason': None}
+    unconfirmed = None
     try:
         is_repo = subprocess.run(['git', '-C', str(root), 'rev-parse', '--is-inside-work-tree'], capture_output=True, env=clean_environment(), check=False).returncode == 0
         if not is_repo:
@@ -1486,6 +2047,7 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
         unrunnable = []
         bash_blockers = []
         unexercised = []
+        flaky = []
         vitest_untraced = bash_untraced = cargo_untraced = False
         new_files = set()
         pytest = False
@@ -1505,8 +2067,11 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
             head_dir = Path(temporary) / 'head'
             fork_dir = Path(temporary) / 'fork' if fork != base else base_dir
             setup_git(root, 'worktree', 'add', '--detach', str(base_dir), base)
+            again_dir = Path(temporary) / 'base-again'
             head_added = False
             fork_added = False
+            again_added = False
+            again_python = None
             try:
                 setup_git(root, 'worktree', 'add', '--detach', str(head_dir), head)
                 head_added = True
@@ -1533,30 +2098,14 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
                 selected = sorted(set(selected) & runnable) + sorted(set(foreign_selected))
                 production = {p: paths[p] for p in paths if p not in test_files and p not in support}
                 new_names = None
+                bash_only = exercised and bash_only_production(root, fork, head, production, test_roots)
+                bash_changes = bash_changed_lines(root, fork, head, production) if bash_only else {}
                 changes = changed_lines(root, fork, head, production) if exercised and foreign_selected else {}
+                sources = python_sources(root, fork, head, production) if exercised and files else {}
                 if not selected:
                     raise NoRepro(cannot_judge or NO_TEST_CASES)
-                for path in [*files, *foreign, *support]:
-                    destination = base_dir / path
-                    for parent in destination.relative_to(base_dir).parents:
-                        if (base_dir / parent).is_symlink():
-                            raise RuntimeError('test file has a symlinked parent: ' + path)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    if destination.is_symlink():
-                        destination.unlink()
-                    mode = git(root, 'ls-tree', head, '--', path).split(b' ', 1)[0]
-                    contents = git(root, 'show', f'{head}:{path}')
-                    if mode == b'120000':
-                        target = os.fsdecode(contents)
-                        if not (destination.parent / target).resolve().is_relative_to(base_dir.resolve()):
-                            raise RuntimeError('test symlink escapes the base worktree: ' + path)
-                        destination.symlink_to(target)
-                    elif mode in (b'100644', b'100755'):
-                        destination.write_bytes(contents)
-                        if mode == b'100755':
-                            destination.chmod(destination.stat().st_mode | 0o111)
-                    else:
-                        raise RuntimeError('unsupported test file mode: ' + path)
+                head_tests = [*files, *foreign, *support]
+                overlay_head_tests(root, head, base_dir, head_tests)
                 for index, (path, name) in enumerate(selected):
                     runner = foreign.get(path)
                     exits = []
@@ -1565,7 +2114,23 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
                     missing_file = Path(temporary) / f'missing-{index}.json'
                     hits = False
                     missing = None
-                    for label, directory, python in (('base', base_dir, base_python), ('head', head_dir, head_python)):
+                    trace = None
+                    for label, directory, python in (('base', base_dir, base_python), ('head', head_dir, head_python),
+                                                     ('again', again_dir, None)):
+                        rerun = label == 'again'
+                        if rerun:
+                            if exits != [1, 0]:
+                                break
+                            unconfirmed = {'name': f'{path}::{name}', 'base_exit': 1, 'head_exit': 0, 'kind': 'unconfirmed',
+                                           'base_output': outputs[0], 'head_output': outputs[1], 'commands': commands[:2]}
+                            if not again_added:
+                                setup_git(root, 'worktree', 'add', '--detach', str(again_dir), base)
+                                again_added = True
+                                overlay_head_tests(root, head, again_dir, head_tests)
+                                again_python = project_python(again_dir, scratch, 'again', setup, pytest, sandbox_root) if files else None
+                            if runner == 'vitest':
+                                copy_vitest_modules(root, again_dir, path)
+                            python = again_python
                         side = label == 'head'
                         with tempfile.TemporaryDirectory(prefix=f'repro-{label}-', dir=temporary) as home:
                             env = case_environment(home, pythonpath)
@@ -1574,33 +2139,80 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
                                 runner_root = root if runner == 'bash' and linux else sandbox_root
                                 side_output = []
                                 try:
-                                    code, command, hits = run_foreign(runner, directory, path, name, env, state,
-                                                                      f'{label}-{index}', side_output, runner_root,
-                                                                       changes if exercised and side and exits == [1] else None)
+                                    run_changes = changes if exercised and side and exits == [1] and not (runner == 'bash' and bash_only) else None
+                                    code, command, observed = run_foreign(runner, directory, path, name, env, state,
+                                                                          f'{label}-{index}', side_output, runner_root,
+                                                                          run_changes)
                                 except NoRepro as error:
-                                    if runner != 'bash':
+                                    if runner != 'bash' or rerun:
                                         raise
                                     bash_blockers.append(str(error))
                                     side_output = [str(error)]
-                                    code, command, hits = 2, [*BASH_COMMAND, path], False
+                                    code, command, observed = 2, [*BASH_COMMAND, path], False
+                                if not rerun:
+                                    hits = observed
                                 outputs.extend(side_output)
                                 exits.append(code)
                                 commands.append(shlex.join(command))
                                 continue
                             command = [python, str(Path(__file__).resolve()), '--case', path, name]
+                            traced = None
+                            trace_pipe = None
+                            trace_out = []
+                            raw_report = None
+                            if side and sources:
+                                key = secrets.token_hex(32)
+                                traced = Path(temporary) / f'trace-report-{index}'
+                                request = Path(home) / 'trace-request'
+                                request.write_text(json.dumps({'sources': sources}), encoding='utf-8')
+                                if os.name == 'nt':
+                                    raw_report = Path(home) / 'trace-raw'
+                                    command += [str(request), str(raw_report)]
+                                else:
+                                    trace_pipe = list(os.pipe())
+                                    command += [str(request), f'fd:{trace_pipe[1]}']
                             if not side:
                                 if isolated:
                                     missing_file = Path(home) / 'missing.json'
                                 env['COLD_REPRO_MISSING'] = str(missing_file)
-                            if isolated:
-                                readable = (*python_inputs(pythonpath), scratch / f'{label}-home')
-                                exits.append(isolated_test(root, (directory, home), command, directory, env, outputs, readable=readable))
-                            else:
-                                exits.append(run_test(command, directory, env, outputs))
+                            trace_kwargs = {'trace_pipe': trace_pipe, 'trace_out': trace_out} if trace_pipe is not None else {}
+                            try:
+                                if isolated:
+                                    readable = (*python_inputs(pythonpath), scratch / f'{label}-home')
+                                    exits.append(isolated_test(root, (directory, home), command, directory, env, outputs,
+                                                               readable=readable, **trace_kwargs))
+                                else:
+                                    exits.append(run_test(command, directory, env, outputs, **trace_kwargs))
+                            finally:
+                                if trace_pipe is not None:
+                                    if trace_pipe[1] is not None:
+                                        os.close(trace_pipe[1])
+                                        trace_pipe[1] = None
+                                    if trace_pipe[0] is not None:
+                                        buf = bytearray()
+                                        try:
+                                            while block := os.read(trace_pipe[0], 65536):
+                                                room = max(0, TRACE_LIMIT + 1 - len(buf))
+                                                if room:
+                                                    buf.extend(block[:room])
+                                        finally:
+                                            os.close(trace_pipe[0])
+                                            trace_pipe[0] = None
+                                        if not trace_out:
+                                            trace_out.append(bytes(buf))
                             if not side and exercised and exits[-1] == 3 and missing_file.is_file():
                                 missing = read_case_json(missing_file)
+                            if traced and exits[-1] == 0:
+                                if raw_report is not None:
+                                    raw = (None if raw_report.is_symlink() or not raw_report.is_file()
+                                           or raw_report.stat().st_size > TRACE_LIMIT
+                                           else raw_report.read_bytes())
+                                else:
+                                    raw = trace_out[0] if trace_out else b''
+                                trace = sign_trace(raw, key, sources, traced)
                             commands.append(subprocess.list2cmdline(command) if os.name == 'nt' else shlex.join(command))
-                    base_exit, head_exit = exits
+                    unconfirmed = None
+                    base_exit, head_exit = exits[:2]
                     bash_errors = [side for side, code in zip(('base', 'head'), exits) if code not in (0, 1)] if runner == 'bash' else []
                     if bash_errors:
                         bash_blockers.append(f'Bash test could not run on {" and ".join(bash_errors)}: {path}')
@@ -1611,23 +2223,55 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
                             base_exit = 3 if all(isinstance(owners, list) and any(name in new_names for name in owners if isinstance(name, str)) for owners in missing) else 2
                         elif base_exit == 3:
                             base_exit = 2
+                    if trace and trace['ran']:
+                        hits = True
+                        outputs[1] = excerpt('Python trace (in-process observer): executed changed line {}:{}. {}'.format(
+                            *trace['ran'][0], outputs[1]), OUTPUT_LIMIT)
+                    if bash_only and base_exit == 1 and head_exit == 0 and runner in (None, 'bash'):
+                        if bash_changes:
+                            obs_env = case_environment(scratch, pythonpath)
+                            try:
+                                if runner == 'bash':
+                                    hits = observe_bash_head(root if linux else None, head_dir, [*BASH_COMMAND, path],
+                                                             obs_env, scratch, bash_changes, discard_output=True)
+                                    if hits:
+                                        outputs[1] = 'Bash observer confirmed execution of a changed Bash command in the pinned head checkout'
+                                else:
+                                    obs_command = [head_python, str(Path(__file__).resolve()), '--case', path, name]
+                                    obs_readable = (*python_inputs(pythonpath), scratch / 'head-home')
+                                    hits = observe_bash_head(root if linux else None, head_dir, obs_command,
+                                                             obs_env, scratch, bash_changes, readable=obs_readable)
+                                    if hits:
+                                        outputs[1] = excerpt(
+                                            f'Bash trace: observed execution of a changed Bash command in the pinned head checkout. {outputs[1]}',
+                                            OUTPUT_LIMIT,
+                                        )
+                            except NoRepro as error:
+                                bash_blockers.append(str(error))
+                                hits = False
+                        else:
+                            hits = False
                     if bash_errors:
                         kind = 'unproven'
-                    elif base_exit in (1, 3) and head_exit == 0 and (not exercised or (hits and runner != 'bash')):
+                    elif exits[2:] not in ([], [1]):
+                        kind = 'flaky'
+                        flaky.append(f'{path}::{name} (exit 1, then {exits[2]})')
+                    elif base_exit in (1, 3) and head_exit == 0 and (not exercised or (hits and (runner != 'bash' or bash_only))):
                         kind = 'proof' if base_exit == 1 else 'missing-on-base'
                     elif base_exit in (1, 3) and head_exit == 0:
                         kind = 'unproven'
-                        if runner is None:
-                            unexercised.append('known limitation CV-03c: the runner cannot observe which changed Python lines executed '
-                                               '(python-coverage-not-runner-observed)')
+                        if runner is None and sources:
+                            unexercised.append(untraced_reason(trace))
                         else:
                             unexercised.append('proof does not exercise the change: no replay established execution of changed production code')
                         vitest_untraced = vitest_untraced or runner == 'vitest'
-                        if runner == 'bash':
+                        if runner == 'bash' and not bash_only:
                             if hits:
                                 bash_blockers.append('bash-observation-in-process')
                             else:
                                 bash_untraced = True
+                        elif bash_only and runner in (None, 'bash'):
+                            bash_untraced = True
                         cargo_untraced = cargo_untraced or runner == 'cargo'
                     elif base_exit == head_exit == 0:
                         kind = 'acceptance'
@@ -1641,8 +2285,10 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
                         unrunnable.append(f'{path}::{name}')
                     report['tests'].append({'name': f'{path}::{name}', 'base_exit': base_exit,
                                             'head_exit': head_exit, 'kind': kind,
-                                            'base_output': outputs[0], 'head_output': outputs[1], 'commands': commands})
+                                            'base_output': outputs[0], 'head_output': outputs[1], 'commands': commands[:2]})
             finally:
+                if again_added:
+                    git(root, 'worktree', 'remove', '--force', str(again_dir))
                 if fork_added:
                     git(root, 'worktree', 'remove', '--force', str(fork_dir))
                 if head_added:
@@ -1653,6 +2299,9 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
         report['result'] = 'PASS' if proof and not regression else 'FAIL'
         for test in report['tests']:
             print(f"{test['name']}: base={test['base_exit']} head={test['head_exit']} ({test['kind']})")
+        if flaky and not proof and not regression:
+            raise RuntimeError('flaky on base, so no fix is proven: ' + ', '.join(flaky)
+                               + '; each failed on base, then did not fail again in a second checkout of the same base')
         if bash_blockers and not regression:
             raise NoRepro('; '.join(dict.fromkeys(bash_blockers)))
         if unexercised and not proof and not regression:
@@ -1674,6 +2323,8 @@ def gate(root, force=False, reason=None, details=None, exercised=False, *, local
         print('FAIL: repro gate: ' + str(exc), file=sys.stderr)
         return 1
     finally:
+        if unconfirmed:
+            report['tests'].append(unconfirmed)
         if report['base'] is not None or report['head'] is not None or 'error' in report:
             evidence.parent.mkdir(parents=True, exist_ok=True)
             evidence.parent.joinpath('.gitignore').write_text('*\n')

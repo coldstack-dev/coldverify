@@ -11,13 +11,14 @@ spec.loader.exec_module(repro)
 
 
 class ReproGate:
-    def gate(self, files):
+    def gate(self, files, exercised=False):
         import subprocess
         import tempfile
         from unittest.mock import patch
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
+        self.checkout = root
         def git(*args):
             return subprocess.check_output(['git', '-C', tmp.name, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost',
                                             *args], stderr=subprocess.DEVNULL, text=True).strip()
@@ -36,5 +37,5 @@ class ReproGate:
         git('commit', '-qm', 'Fix value')
         head = git('rev-parse', 'HEAD')
         with patch.dict('os.environ', {'GIT_DIR': '/nonexistent/cold-repro-git'}):
-            code = repro.gate(root, True, None, ['Fix value', '', base, head])
+            code = repro.gate(root, True, None, ['Fix value', '', base, head], exercised=exercised)
         return code, json.loads((root / '.cold/verify-repro.json').read_text())

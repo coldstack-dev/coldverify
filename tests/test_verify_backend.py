@@ -103,7 +103,8 @@ esac
 '''
 
 HOLDER = ('import os, sys, time\nsys.path.insert(0, sys.argv[1])\nimport verify_backend\n'
-          'with verify_backend.shell("coldbox"):\n    print("up", os.getpid(), flush=True)\n    time.sleep(60)\n')
+          'with verify_backend.shell("coldbox"):\n    print("up", os.getpid(), flush=True)\n'
+          '    deadline = time.monotonic() + 60\n    while time.monotonic() < deadline:\n        time.sleep(0.1)\n')
 
 @unittest.skipUnless(os.name == 'posix', 'drives the native snapshot export')
 class ConfiguredBackend(unittest.TestCase):
@@ -156,17 +157,17 @@ class ConfiguredBackend(unittest.TestCase):
     def calls_made(self):
         return self.calls.read_text().splitlines() if self.calls.exists() else []
 
-    def assert_python_replay_incomplete(self, result, receipt):
+    def assert_python_proof(self, result, receipt):
         output = result.stdout + result.stderr
-        self.assertEqual((result.returncode, receipt['result']), (2, 'INCOMPLETE'), output)
-        self.assertEqual(receipt['checks']['repro'][0], 'INCOMPLETE')
-        self.assertIn('python-coverage-not-runner-observed', receipt['checks']['repro'][1])
+        self.assertEqual((result.returncode, receipt['result']), (0, 'PASS'), output)
+        self.assertEqual(receipt['checks']['repro'], ['PASS', '1 repro tests failed on base and passed on head'])
         self.assertEqual(receipt['checks']['tests'], ['PASS', '2 tests ran fresh and passed'])
-        self.assertIn('tests/test_calc.py::Add.test_add: base=1 head=0 (unproven)', output)
+        self.assertIn('tests/test_calc.py::Add.test_add: base=1 head=0 (proof)', output)
+        self.assertIn('Python trace (in-process observer): executed changed line calc.py:2.', receipt['repro']['tests'][0]['head_output'])
 
     def test_container_backend_runs_the_repro_and_the_suite_in_the_container(self):
         result, receipt = self.verify('container:ubuntu:24.04')
-        self.assert_python_replay_incomplete(result, receipt)
+        self.assert_python_proof(result, receipt)
         self.assertEqual((receipt['environment']['backend'], receipt['environment']['isolation']),
                          ('container:ubuntu:24.04', 'container'))
         self.assertEqual(receipt['repro']['backend'], 'container:ubuntu:24.04')
@@ -185,14 +186,9 @@ class ConfiguredBackend(unittest.TestCase):
             os.environ.pop('COLDBOX_GUEST', None)
             in_guest = verify_context.coldbox_guest()
         criteria = receipt['checks'].pop('criteria')
-        self.assertEqual(criteria[0], 'INCOMPLETE')
-        if in_guest:
-            self.assertEqual(criteria[1], verify_criteria.GUEST)
-        else:
-            self.assertIn('acceptance criteria no proof test covers', criteria[1])
-        self.assert_python_replay_incomplete(result, receipt)
-        self.assertEqual({name: check[0] for name, check in receipt['checks'].items()},
-                         {name: 'INCOMPLETE' if name == 'repro' else 'PASS' for name in receipt['checks']})
+        self.assertEqual(criteria if in_guest else criteria[0], ['INCOMPLETE', verify_criteria.GUEST] if in_guest else 'PASS')
+        self.assert_python_proof(result, receipt)
+        self.assertEqual({check[0] for check in receipt['checks'].values()}, {'PASS'}, result.stdout + result.stderr)
         self.assertEqual('criteria not evaluated in a CI guest' in receipt['reason'], bool(in_guest), receipt['reason'])
         self.assertEqual((receipt['environment']['backend'], receipt['environment']['isolation']), ('coldbox', 'coldbox-vm'))
         calls = self.calls_made()
@@ -202,7 +198,7 @@ class ConfiguredBackend(unittest.TestCase):
     def test_coldbox_api_without_an_api_subcommand_runs_in_a_disposable_vm(self):
         result, receipt = self.verify('coldbox-api', GITHUB_REPOSITORY='example-org/native-tool')
         output = result.stdout + result.stderr
-        self.assert_python_replay_incomplete(result, receipt)
+        self.assert_python_proof(result, receipt)
         self.assertIn('the coldbox backend has no api subcommand; running in a disposable Coldbox VM instead', output)
         self.assertEqual((receipt['environment']['backend'], receipt['environment']['isolation']), ('coldbox-api', 'coldbox-vm'))
         calls = self.calls_made()
@@ -317,7 +313,7 @@ class ConfiguredBackend(unittest.TestCase):
 
     def test_local_backend_runs_a_runner_repository_on_this_machine(self):
         result, receipt = self.verify('local', GITHUB_REPOSITORY='example-org/sample')
-        self.assert_python_replay_incomplete(result, receipt)
+        self.assert_python_proof(result, receipt)
         self.assertEqual((receipt['environment']['backend'], receipt['environment']['isolation']), ('local', 'local'))
         self.assertEqual(self.calls_made(), [])
 
@@ -395,10 +391,15 @@ class ColdboxBackendHost(unittest.TestCase):
             with self.subTest(signal=number.name):
                 self.calls.unlink(missing_ok=True)
                 child = subprocess.Popen([sys.executable, '-c', HOLDER, str(ROOT / 'ci')], stdout=subprocess.PIPE, text=True)
-                self.assertTrue(child.stdout.readline().startswith('up '))
-                child.send_signal(number)
-                self.assertEqual(child.wait(timeout=30), 128 + number)
-                child.stdout.close()
+                try:
+                    self.assertTrue(child.stdout.readline().startswith('up '))
+                    child.send_signal(number)
+                    self.assertEqual(child.wait(timeout=30), 128 + number)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=5)
+                    child.stdout.close()
                 self.assertEqual(self.calls_made(), ['coldbox vm up', 'coldbox vm exec', 'coldbox vm down', 'coldbox deleted'])
 
     def stop_traced_run(self, stop):
@@ -414,10 +415,15 @@ class ColdboxBackendHost(unittest.TestCase):
                     self.calls.unlink(missing_ok=True)
                     traced = subprocess.Popen([sys.executable, '-c', tracer, str(ROOT / 'ci'), folder, HOLDER],
                                               stdout=subprocess.PIPE, text=True, start_new_session=True)
-                    suite = int(traced.stdout.readline().split()[1])
-                    stop(traced, number)
-                    self.assertEqual(traced.wait(timeout=30), 128 + number)
-                    traced.stdout.close()
+                    try:
+                        suite = int(traced.stdout.readline().split()[1])
+                        stop(traced, number)
+                        self.assertEqual(traced.wait(timeout=30), 128 + number)
+                    finally:
+                        if traced.poll() is None:
+                            traced.kill()
+                            traced.wait(timeout=5)
+                        traced.stdout.close()
                     self.assertEqual(self.calls_made(), ['coldbox vm up', 'coldbox vm exec', 'coldbox vm down', 'coldbox deleted'])
                     self.assertFalse(Path(f'/proc/{suite}').exists())
 

@@ -13,6 +13,13 @@ classifiers = ["Operating System :: POSIX"]
 [project.scripts]
 coldverify = "coldverify.ci.console:main"
 
+[dependency-groups]
+dev = [
+    "jsonschema==4.19.2",
+    "pytest==9.0.3",
+    "pygments==2.20.0",
+]
+
 [tool.setuptools]
 packages = ["coldverify", "coldverify.ci"]
 package-dir = {"coldverify" = "."}

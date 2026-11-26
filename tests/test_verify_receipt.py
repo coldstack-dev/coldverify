@@ -8,9 +8,11 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -2029,12 +2031,62 @@ class RemoteFlowSession(unittest.TestCase):
         self.assertIn('finished', output)
 
     def test_a_flow_killed_by_a_signal_never_records_as_its_own_exit_0_or_1(self):
+        previous = signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        self.addCleanup(signal.signal, signal.SIGHUP, previous)
         self.flow.write_text(f'#!/bin/sh\ntouch {self.marker}\nkill -HUP $$\nsleep 5\nexit 0\n')
         leader = "import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])"
         remote = self.with_setsid(f'#!/bin/sh\nexec python3 -c "{leader}" {shutil.which("setsid")} "$@"\n')
         code, _, _ = self.run_remote(remote)
         self.assertTrue(self.marker.exists())
         self.assertEqual(code, 128 + 1)
+
+    def test_extract_back_keeps_regular_files_and_dirs_and_drops_unsafe_members(self):
+        archive = self.folder / 'back.tar'
+        outside = self.folder / 'escaped.txt'
+        with tarfile.open(archive, 'w') as members:
+            for name, payload in (('exit', b'0\n'), ('output.txt', b'ok\n'), ('artifacts/nested/log.txt', b'hi\n')):
+                info = tarfile.TarInfo(name)
+                info.size = len(payload)
+                members.addfile(info, io.BytesIO(payload))
+            empty_dir = tarfile.TarInfo('artifacts/empty')
+            empty_dir.type = tarfile.DIRTYPE
+            members.addfile(empty_dir)
+            traversal = tarfile.TarInfo('../escaped.txt')
+            traversal.size = 4
+            members.addfile(traversal, io.BytesIO(b'evil'))
+            absolute = tarfile.TarInfo(str(outside))
+            absolute.size = 4
+            members.addfile(absolute, io.BytesIO(b'evil'))
+            symlink = tarfile.TarInfo('artifacts/link')
+            symlink.type = tarfile.SYMTYPE
+            symlink.linkname = '/etc/passwd'
+            members.addfile(symlink)
+            hardlink = tarfile.TarInfo('artifacts/hard')
+            hardlink.type = tarfile.LNKTYPE
+            hardlink.linkname = 'exit'
+            members.addfile(hardlink)
+            fifo = tarfile.TarInfo('artifacts/pipe')
+            fifo.type = tarfile.FIFOTYPE
+            members.addfile(fifo)
+
+        destination = self.folder / 'extracted'
+        verify_flows.extract_back(archive, destination)
+        self.assertEqual((destination / 'exit').read_text(), '0\n')
+        self.assertEqual((destination / 'output.txt').read_text(), 'ok\n')
+        self.assertEqual((destination / 'artifacts/nested/log.txt').read_text(), 'hi\n')
+        self.assertTrue((destination / 'artifacts/empty').is_dir())
+        self.assertFalse(outside.exists())
+        self.assertFalse((destination / 'artifacts/link').exists())
+        self.assertFalse((destination / 'artifacts/link').is_symlink())
+        self.assertFalse((destination / 'artifacts/hard').exists())
+        self.assertFalse((destination / 'artifacts/pipe').exists())
+
+    def test_run_remote_extracts_flow_results_without_tarfile_extractall(self):
+        with mock.patch.object(tarfile.TarFile, 'extractall',
+                               side_effect=AssertionError('run_remote must not call TarFile.extractall')):
+            code, output, _ = self.run_remote(['sh', '-c'])
+        self.assertEqual(code, 1)
+        self.assertIn('finished', output)
 
     def test_a_flow_that_times_out_in_a_container_is_incomplete_and_the_container_is_removed(self):
         bin_dir = self.folder / 'docker-bin'

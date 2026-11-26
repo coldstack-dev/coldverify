@@ -203,7 +203,7 @@
               "name": {"type": "string"},
               "base_exit": {"type": "integer"},
               "head_exit": {"type": "integer"},
-              "kind": {"enum": ["proof", "missing-on-base", "acceptance", "unchanged", "regression", "unproven"]},
+              "kind": {"enum": ["proof", "missing-on-base", "acceptance", "unchanged", "regression", "unproven", "flaky", "unconfirmed"]},
               "base_output": {"type": "string"},
               "head_output": {"type": "string"},
               "commands": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}

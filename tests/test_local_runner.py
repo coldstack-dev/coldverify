@@ -82,13 +82,14 @@ class OutsiderRunsLocally(unittest.TestCase):
         configured = self.run_tool(str(ROOT / 'ci/linux-verify.py'), '--platform', str(self.repo), COLD_VERIFY_HOST='runner-a')
         self.assertEqual(configured.stdout.strip(), 'linux-generic', configured.stderr)
 
-    def test_python_bug_fix_replays_on_this_machine_without_ssh(self):
+    def test_bug_fix_passes_on_this_machine_without_ssh(self):
         result = self.run_tool(str(ROOT / 'coldverify'), '--ci', '--builder-model', criteria_shim.BUILDER, '--claim', 'add adds')
         output = result.stdout + result.stderr
-        self.assertEqual(result.returncode, 2, output)
-        self.assertIn('COLDVERIFY INCOMPLETE', output)
-        self.assertIn('tests/test_calc.py::Add.test_add: base=1 head=0 (unproven)', output)
-        self.assertIn('python-coverage-not-runner-observed', output)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn('COLDVERIFY PASS', output)
+        self.assertIn('tests/test_calc.py::Add.test_add: base=1 head=0 (proof)', output)
+        self.assertIn('1 repro tests failed on base and passed on head', output)
+        self.assertNotIn('python-coverage-not-runner-observed', output)
         self.assertIn('2 tests ran fresh and passed', output)
         self.assertNotIn('ssh', self.shim_calls())
 
@@ -209,12 +210,12 @@ class OutsiderRunsLocally(unittest.TestCase):
 
     def test_preview_messages_leave_real_run_verdicts_alone(self):
         strict, verdict, compat, preview, output = self.verdicts()
-        self.assertEqual((strict, verdict, compat, preview), (2, ['COLDVERIFY INCOMPLETE'], 0, 2), output)
+        self.assertEqual((strict, verdict, compat, preview), (0, ['COLDVERIFY PASS'], 0, 2), output)
         self.assertIn('does not support --preview', output)
         self.git('rm', '-q', '.fleet/verify.sh')
         self.git('commit', '-qm', 'Fix add without a recipe')
         strict, verdict, compat, preview, output = self.verdicts()
-        self.assertEqual((strict, verdict, compat, preview), (2, ['COLDVERIFY INCOMPLETE'], 0, 2), output)
+        self.assertEqual((strict, verdict, compat, preview), (0, ['COLDVERIFY PASS'], 0, 2), output)
         self.assertIn('no .fleet/verify.sh recipe', output)
 
     def test_a_recipe_whose_only_subtest_skipped_is_incomplete_even_with_a_red_green_repro(self):
@@ -235,9 +236,8 @@ class OutsiderRunsLocally(unittest.TestCase):
         self.assertEqual(result.returncode, 2, output)
         self.assertIn('COLDVERIFY INCOMPLETE', output)
         receipt = json.loads((self.repo / '.cold/verify-receipt.json').read_text())
-        self.assertEqual(receipt['checks']['repro'][0], 'INCOMPLETE')
-        self.assertIn('python-coverage-not-runner-observed', receipt['checks']['repro'][1])
-        self.assertIn('tests/test_calc.py::Add.test_add: base=1 head=0 (unproven)', output)
+        self.assertEqual(receipt['checks']['repro'], ['PASS', '1 repro tests failed on base and passed on head'])
+        self.assertIn('tests/test_calc.py::Add.test_add: base=1 head=0 (proof)', output)
         self.assertEqual(receipt['checks']['tests'], ['INCOMPLETE', 'the JUnit XML records no test that ran'])
 
     def use_recipe_on_main(self, recipe):
@@ -247,7 +247,7 @@ class OutsiderRunsLocally(unittest.TestCase):
         self.git('commit', '-qm', 'Change the recipe')
         self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
 
-    def test_pytest_bug_fix_replays_with_the_right_counts(self):
+    def test_pytest_bug_fix_passes_with_the_right_counts(self):
         recipe = (f'{shlex.quote(sys.executable)} "$COLD_VERIFY_PYTEST" -q\n'
                   if importlib.util.find_spec('pytest') else PYTEST_RECIPE)
         self.use_recipe_on_main(recipe)
@@ -255,15 +255,14 @@ class OutsiderRunsLocally(unittest.TestCase):
                                               'tests/test_calc_pytest.py': 'import calc\n\n\ndef test_add():\n    assert calc.add(2, 3) == 5\n'})
         result = self.run_tool(str(ROOT / 'coldverify'), '--ci', '--builder-model', criteria_shim.BUILDER, '--claim', 'add adds')
         output = result.stdout + result.stderr
-        self.assertEqual(result.returncode, 2, output)
-        self.assertIn('COLDVERIFY INCOMPLETE', output)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn('COLDVERIFY PASS', output)
         receipt = json.loads((self.repo / '.cold/verify-receipt.json').read_text())
-        self.assertEqual(receipt['checks']['repro'][0], 'INCOMPLETE')
-        self.assertIn('python-coverage-not-runner-observed', receipt['checks']['repro'][1])
+        self.assertEqual(receipt['checks']['repro'], ['PASS', '1 repro tests failed on base and passed on head'])
         self.assertEqual(receipt['checks']['tests'], ['PASS', '2 tests ran fresh and passed'])
         repro = json.loads((self.repo / '.cold/verify-repro.json').read_text())
-        self.assertEqual([(t['name'], t['base_exit'], t['head_exit']) for t in repro['tests']],
-                         [('tests/test_calc_pytest.py::test_add', 1, 0)])
+        self.assertEqual([(t['name'], t['base_exit'], t['head_exit'], t['kind']) for t in repro['tests']],
+                         [('tests/test_calc_pytest.py::test_add', 1, 0, 'proof')])
         self.assertNotIn('ssh', self.shim_calls())
 
     def test_pytest_function_that_passes_on_base_stays_a_failure(self):

@@ -69,7 +69,7 @@ def checked_out(root, commit, checkout):
 
 
 def sandboxed(root, writable, network, command, checkout, env, output, readable=(), log=None):
-    prefix = sandbox(root, writable, network, readable)
+    prefix = sandbox(root, writable, network, readable, writable_tmp=False)
     started = time.monotonic()
     code = verify_repro.run_sandboxed(prefix, ['/bin/sh', '-c', command], checkout, env, capture=output, output=log)
     timed_out = code == 2 and time.monotonic() - started >= verify_repro.CASE_TIMEOUT

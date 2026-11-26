@@ -515,7 +515,7 @@ class CriteriaCheck(unittest.TestCase):
         digest = hashlib.sha256(manifest.encode()).hexdigest()
 
         def side(name, commit, tests, passed, **extra):
-            return {'schema': 'coldbox.receipt/v1', 'id': name, 'mode': 'local', 'sha': commit, 'host': 'vm-01',
+            return {'schema': 'coldbox.receipt/v1', 'id': name, 'mode': 'local', 'sha': commit, 'host': 'build-host',
                     'exit': int(not passed), 'vm': {'name': name, 'destroyed': True},
                     'suite_observation': {'schema': 'coldbox.suite-observation/v1', 'result': 'PASS' if passed else 'FAIL',
                                           'commit': commit, 'tree': self.tree(commit),

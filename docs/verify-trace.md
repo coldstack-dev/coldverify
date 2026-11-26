@@ -239,13 +239,61 @@ that is guaranteed free of secrets.
 1. Claim: the `## Claim` section of the PR description, or `--claim TEXT`.
    A run with no claim is `INCOMPLETE`.
 2. Repro, for every change: select new or changed Python unittest cases and
-   module-level pytest functions (`def test_add(): assert ...`). Strict Python
-   replay records the assertion failure on base (exit 1) and pass on head
-   (exit 0) as `unproven` until the runner can independently observe a
-   changed line on the pinned revision. Without another qualifying proof,
-   the repro is `INCOMPLETE` with reason `python-coverage-not-runner-observed`
-   (known runner limitation CV-03c). The receipt lists each case’s base and head exits.
-   On repositories where `coldbox verify` is informational, this result leaves the merge decision to the required checks.
+   module-level pytest functions (`def test_add(): assert ...`). At least one
+   must be proof: assertion failure on base (exit 1), pass on head (exit 0),
+   and on head it must run at least one changed non-test line inside a
+   function. Lines that run only at module level or while a module is being
+   imported, such as a bumped constant, don't count. A function's own `def`
+   line doesn't count when the function is called, so a changed signature or
+   default is not proven by a call. A hunk that only deletes lines adds no
+   line to observe, so a deletion-only change is `unproven`. The replay process
+   observes the head run with `sys.monitoring`. A line counts only when the
+   running code object equals the one compiled from the pinned head file, so
+   other code compiled under the changed file's name is not a hit. During the
+   run and immediately after the test finishes, the observer guards calls to
+   `sys.monitoring` mutators on its tool id, checks tool ownership, global
+   `PY_START` and bound-function `LINE` event state, and runs a private
+   post-test sentinel function whose execution must fire the live callbacks.
+   Those live and post-test checks detect `sys.monitoring` disabling, callback
+   replacement or save/restore, and tool-id freeing/reclaiming (including on
+   Python 3.12 where `free_tool_id` leaves callbacks attached), failing closed
+   when detected. The per-run HMAC-SHA256 signing key stays strictly in the
+   parent process and never enters the child request, environment, disk, or
+   interpreter memory. On POSIX the replay streams its raw observation payload
+   back to the parent runner over a parent-owned write-only pipe fd marked
+   non-inheritable before candidate code runs; after the child exits, the
+   parent validates the payload and integrity flag, HMAC-signs the report with
+   the parent-only key, and verifies it with `read_trace`. On Linux strict
+   runs, the child executes inside the `bwrap` replay sandbox while the parent
+   writes the signed report outside that sandbox; other POSIX hosts use the
+   same pipe transport without a `bwrap` filesystem sandbox. On Windows, replay
+   runs without that filesystem sandbox and without `pass_fds`: the child
+   writes its raw observation to a writable per-case file, and after the child
+   exits the parent validates, HMAC-signs, and verifies the report using the
+   parent-only key (without claiming a filesystem sandbox on Windows). On all
+   platforms, parent-held signing keeps the key out of the child's inputs,
+   environment, and address space, but keeping the key in the parent process
+   does not by itself provide OS process-memory isolation where no OS/UID/PID
+   sandbox isolates the child from its parent (for example, unsandboxed Windows
+   or non-Linux runs). A report that is missing, fails the
+   integrity check, is unsigned, wrongly signed, or names a line outside
+   the diff never counts, and the repro is `INCOMPLETE` with reason
+   `python-coverage-not-runner-observed`. A 1/0 test whose signed report
+   names no changed line that ran is `unproven`. If no other test is proof, the repro is
+   `INCOMPLETE` with the reason "proof does not exercise the change" and the
+   changed function lines that did not run. Only the replay process is
+   observed. Code that runs in a subprocess the test starts, or in a
+   pytest-xdist worker, is not. Limit: this is an observation from inside
+   the test's own process, not the independent out-of-process observation that
+   CV-03c named. True adversarial memory/process isolation of untrusted Python
+   code requires an OS/VM boundary: because the observer and test share one
+   CPython interpreter (and startup hooks such as `.pth` or `sitecustomize` run
+   before the observer starts), hostile in-process code can still bypass
+   same-process checks — for example by writing directly to the inherited pipe
+   fd, mutating observer state via frame/GC/`ctypes` introspection, or hooking
+   interpreter startup. The signed JUnit report and the Bash observer have the
+   same in-process limit. Coldverify does not detect such code. Review of the
+   change is the defence.
    `--compat` keeps the plain 1/0 rule.
    Strict mode selects new or changed test-named `.sh` files with a
    `#!/bin/bash`, `#!/usr/bin/bash`, or `#!/usr/bin/env bash` shebang.
@@ -257,10 +305,14 @@ that is guaranteed free of secrets.
    a changed production line in the pinned head checkout. The sandbox mounts
    observed source files read-only. Use an absolute source path if the test
    changes directories before reaching a changed command. Strict verification
-   treats a reported hit as `unproven` and returns `INCOMPLETE` with
-   `bash-observation-in-process`. CV-03c tracks runner-side observation for
-   qualified proof. The receipt records the reported hit status and omits
-   observed command text, expanded values, stdout, and stderr.
+   treats a reported hit from a mixed or non-Bash change as `unproven` and
+   returns `INCOMPLETE` with `bash-observation-in-process`. When every changed
+   production file is a Bash script, strict Linux replay runs the Python or
+   Bash test cleanly on base (exit 1) and head (exit 0), then runs a
+   pinned-head observation pass that confirms execution of a changed executable
+   Bash line (excluding comment-only and blank-line edits) to qualify as
+   `proof`. The receipt records the reported hit status and omits observed
+   command text, expanded values, stdout, and stderr for Bash tests.
    Go, Rust and JavaScript tests are selected too, one top-level test at a
    time: `go test -run` next to `go.mod`, `cargo test --test` for files directly
    in a crate's `tests/`, and `jest -t` (when `package.json` names jest) or
@@ -300,12 +352,18 @@ that is guaranteed free of secrets.
    also fails. Without proof the gate still fails (or is `INCOMPLETE` under
    the existing conditions below). Output and JSON tests include `kind`:
    `proof`, `acceptance`, `unchanged`, `regression` for blocking transitions,
-   or `unproven` for other transitions that supply no proof. An error,
+   `unproven` for other transitions that supply no proof, or `flaky`. A test
+   that exits 1 on base and 0 on head runs once more in a second checkout of
+   the same base, prepared the same way; if it does not exit 1 there again, the test is `flaky` and
+   never proof, and with no proof the gate fails and names it. If that
+   second run cannot be set up or started, the test is recorded as
+   `unconfirmed` and the gate stops with the error. An error,
    skip or `xfail` is not a failure on base, except in strict runs when the
    error is an `ImportError` or `AttributeError` for a name the head adds to
    non-test code in that same module or class (a new function, class,
    variable or module). That base error
-   is exit 3, and a head pass records an `unproven` 3/0 replay. Pytest functions run under
+   is exit 3, and a head pass that runs a changed line makes the test
+   `missing-on-base`, which counts as proof for a new feature. Pytest functions run under
    pytest, which is installed for the repro when the project doesn't provide
    it. Pytest test classes are not reproduced yet.
    No such test, uncommitted work, or `--no-repro-reason TEXT` is

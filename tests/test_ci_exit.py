@@ -71,6 +71,31 @@ class MergeGateExit(unittest.TestCase):
                               repro=('INCOMPLETE', 'proof does not exercise the change'))
         self.assertEqual(exit_code(unexercised, True)[0], 0)
 
+    def test_a_bug_fix_whose_only_failing_test_is_flaky_on_base_fails_even_when_the_repro_is_incomplete(self):
+        flaky = receipt(evidence={'opt_out_reason': None, 'tests': [{'name': 'pin', 'base_exit': 1, 'head_exit': 0, 'kind': 'flaky'}]},
+                        repro=('INCOMPLETE', 'repro: Bash test could not run on base'))
+        self.assertEqual(exit_code(flaky, True)[0], 1)
+
+    def test_a_bug_fix_with_a_flaky_test_and_no_proof_fails_even_beside_an_unobserved_test(self):
+        tests = [{'name': 'pin', 'base_exit': 1, 'head_exit': 0, 'kind': 'flaky'},
+                 {'name': 'other', 'base_exit': 1, 'head_exit': 0, 'kind': 'unproven'}]
+        for verdict in ('INCOMPLETE', 'FAIL'):
+            with self.subTest(repro=verdict):
+                mixed = receipt(evidence={'opt_out_reason': None, 'tests': tests}, repro=(verdict, 'repro: flaky on base'))
+                self.assertEqual(exit_code(mixed, True)[0], 1)
+
+    def test_a_bug_fix_whose_second_base_run_could_not_run_fails_even_beside_an_unobserved_test(self):
+        tests = [{'name': 'first', 'base_exit': 1, 'head_exit': 0, 'kind': 'unproven'},
+                 {'name': 'second', 'base_exit': 1, 'head_exit': 0, 'kind': 'unconfirmed'}]
+        aborted = receipt(evidence={'opt_out_reason': None, 'tests': tests}, repro=('INCOMPLETE', 'repro: the sandbox did not start'))
+        self.assertEqual(exit_code(aborted, True)[0], 1)
+
+    def test_a_bug_fix_with_a_proof_passes_beside_a_flaky_test(self):
+        tests = [{'name': 'pin', 'base_exit': 1, 'head_exit': 0, 'kind': 'flaky'},
+                 {'name': 'other', 'base_exit': 1, 'head_exit': 0, 'kind': 'proof'}]
+        proven = receipt('PASS', evidence={'opt_out_reason': None, 'tests': tests}, repro=('PASS', '1 repro tests failed on base and passed on head'))
+        self.assertEqual(exit_code(proven, True)[0], 0)
+
     def test_a_bug_fix_with_only_acceptance_tests_fails(self):
         accepted = receipt(evidence={'opt_out_reason': None, 'tests': [{'name': 'a', 'base_exit': 0, 'head_exit': 0, 'kind': 'acceptance'}]},
                            repro=('INCOMPLETE', 'proof does not exercise the change'))

@@ -11,7 +11,7 @@ Every CI run prints `coldverify environment: <sha256>`. The hash covers the gues
 
 The scan runs release-check's `Scanner.file` over every file the pull request adds or changes. Coldbox supplies the
 scanner in a sibling `release-check` directory. Standalone clones and Python installs include a copy from
-[Coldrelease](https://github.com/TayHCode/coldrelease/blob/aa42a4730f3d0d65fd7a867f1c61649adf766237/release_check.py).
+[Coldrelease](https://github.com/coldstack-dev/coldrelease/blob/aa42a4730f3d0d65fd7a867f1c61649adf766237/release_check.py).
 It reports `secrets` findings on the lines the pull request adds. It also reports
 credential files, such as `*.pem`, when the pull request adds them. Private data such as host names is not reported,
 because these repositories are private.

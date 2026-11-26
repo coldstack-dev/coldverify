@@ -278,6 +278,52 @@ FAIL and 2 is INCOMPLETE. Any other exit, or a stdout that is not JSON, is an
 infrastructure error, so nothing is posted. Exit 0 from `--manifest` prints the
 manifest instead.
 
+## Stop hook
+
+`coldverify --stop-hook` answers one question for an agent that is about to
+stop: is the last receipt in this checkout a `PASS` for exactly what is here
+now? It reads `.cold/verify-receipt.json` and asks Git three things. It runs
+no repro, no tests and no VM, and writes nothing.
+
+It exits 0 only when all of these hold:
+
+- the receipt's `result` is `PASS` and it is not a `--deployed` receipt;
+- its `commit` and `tree` are the current `HEAD` and `HEAD^{tree}`, and it
+  records a suite run at that commit (`run.head`); a `PASS` with no `run` or
+  no `run.head` is refused;
+- `git status --porcelain --untracked-files=all` is empty: no staged,
+  unstaged or untracked change since the run. Ignored files are not compared.
+
+Otherwise it exits 2 and prints one line on stderr,
+`COLDVERIFY STOP REFUSED: <reason>. Next: commit the work, run coldverify, and
+stop only after it prints COLDVERIFY PASS`. The reason names what is wrong: no
+receipt, a `FAIL` or `INCOMPLETE` receipt with its reason, a receipt for
+another commit, or the changed paths. An edit that was put back, so the tree is
+the committed one again, still matches.
+
+Claude Code and Codex both take exit 2 from a `Stop` hook as "keep working"
+and give the model the stderr line. On exit 0 the line
+`COLDVERIFY STOP OK: ...` also goes to stderr and stdout stays empty, because
+Codex accepts only JSON on a `Stop` hook's stdout. The same entry works in a
+project's `.claude/settings.json` and `.codex/hooks.json`:
+
+```
+{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "coldverify --stop-hook", "timeout": 10}]}]}}
+```
+
+The hook refuses the first stop of a turn until a matching `PASS` exists,
+including in a session that changed nothing. Both tools send the hook a JSON
+object on stdin with `stop_hook_active` set to true once a `Stop` hook has
+already continued the turn. For a refusal the hook then prints
+`COLDVERIFY STOP WARNING: <reason>. ... the work is NOT verified` on stderr and
+exits 0, so an agent that cannot reach `PASS` is sent back to work once and is
+not held in a loop. Empty stdin, a terminal, or anything that is not that JSON
+object counts as a first stop. The hook waits at most one second for stdin.
+
+It checks freshness, not authenticity: the receipt is a file in the checkout
+that the agent can write. The published receipt and `--require-receipt` are
+the gate that does not trust the checkout.
+
 ## Verification flows
 
 A project declares a flow by committing an executable file (mode `100755`)
@@ -554,7 +600,7 @@ Verdicts are `PASS`, `FAIL` or `INCOMPLETE`. A check is a two-item array:
 | `risk.signoff.pull_request` | integer | The PR the trusted host reviewed in the repository that owns the check run. |
 | `checks` | object | One check per gate, in the order they ran. |
 | `checks.claim` | check | `PASS` when a claim was stated, else `INCOMPLETE`. |
-| `checks.repro` | check | Absent in a deployed run. The repro gate requires proof and no blocking transition. When the test gate found no new or changed cases, a criterion-linked observed flow can supply the proof. Acceptance (0/0) and unchanged non-zero tests never count as proof. `INCOMPLETE` with the error when the repro host is unreachable or drops the connection, staging or the transfer to it fails, or `git fetch` or `git worktree add` fails. |
+| `checks.repro` | check | Absent in a deployed run. The repro gate requires proof and no blocking transition. When the test gate found no new or changed cases, a criterion-linked observed flow can supply the proof. Acceptance (0/0) and unchanged non-zero tests never count as proof. Every test that fails on base and passes on head runs once more in a second checkout of the same base, prepared the same way; one that does not fail there again is `flaky`, never proof, and with no proof the check is `FAIL`, ahead of any `INCOMPLETE` reason (`repro: flaky on base, so no fix is proven: NAME (exit 1, then 0); each failed on base, then did not fail again in a second checkout of the same base`). `INCOMPLETE` with the error when the repro host is unreachable or drops the connection, staging or the transfer to it fails, or `git fetch` or `git worktree add` fails. |
 | `checks.tests` | check | Absent in a deployed run. The test run's verdict (`run.result`, `run.reason`; `PASS` with `reused from <check run URL>: ...` when the run was reused), or `INCOMPLETE` when the tests did not run or `verify-result.json` has an unknown version. |
 | `checks.tamper` | check | Absent in a deployed run. Test weakening and evidence tampering, compared with the merge base of `repro.base` and `repro.head`. `INCOMPLETE` when a test file is deleted or moved out of the test paths; a Python test case is deleted; a `skip`, `skipif`, `skipIf`, `skipUnless`, `skipTest`, `SkipTest`, `xfail`, `expectedFailure`, `xit`, `xdescribe` or `xtest` marker appears on a line of a test file or `conftest.py` that base didn't have, or is added to a pre-existing Python test case; an assertion (`assert`, or a call named `assert*`, `fail*` or `raises`) of a pre-existing Python test case, including methods of any top-level `Test*` class, is removed, changed, or moved under different control flow, or the case gains a `return`, `break` or `continue`; a file under `.fleet/flows/` is edited, deleted or renamed (`flow changed; needs review: PATH`; adding one is fine); a `.fleet/verify.*` file is added or edited, or deleted while another stays (`recipe changed; needs review: PATH`), or has uncommitted changes; the PR's `## Claim` section, re-read live with `gh pr view` after the run, differs from `claim`, or its `Builder-Model:` lines differ from those the run started with; or any of these comparisons fails. Replacing an exact expected integer or string literal in a top-level equality assertion stays `INCOMPLETE`, and the receipt names the test, subject, and old and new values. A matching field across a deleted and an added case also appears for review alongside the deletion. Otherwise `PASS`. |
 | `checks.criteria` | check | Absent in a deployed run. In a Coldbox guest always `INCOMPLETE` (`acceptance criteria are checked by the separate "coldverify criteria" check on the PR head, run on a trusted host; no model credential in the CI guest by design`), without calling `cold` or `codex`. `PASS` when the verifier derived at least one acceptance criterion and every one is covered by a proof test or observed flow. `INCOMPLETE` when a criterion has no proof (`acceptance criteria no proof test covers: C2 (...)`); when there is no claim, no builder (no `--builder-model`: a `Builder-Model:` line in the PR description alone never chooses a verifier, #122), PR `Builder-Model:` lines (anywhere in the description, `## Claim` included) that do not name the same models as `--builder-model` (a missing line too) when the run has a PR, a failed PR lookup (the lines cannot be compared), or no repro base and head; when a tracked path cannot be safely materialized in a criteria snapshot (the reason names the path); or when `cold`, `codex` or the verifier's answer fails (in a Coldbox guest a missing tool says `no model credential in the CI guest by design`) (missing tool, non-zero exit, timeout, malformed or incomplete JSON, a criterion over 500 characters, a link to a test that is not a proof, or a chosen model that is a builder). |
@@ -567,11 +613,11 @@ Verdicts are `PASS`, `FAIL` or `INCOMPLETE`. A check is a two-item array:
 | `repro.tests` | array | One entry per reproduced test. |
 | `repro.tests[].name` | string | `<path>::<Class>.<method>` or `<path>::<function>`. |
 | `repro.tests[].base_exit` | integer | The test's exit on the base commit. Proof requires 1 (assertion failure), or 3 for `missing-on-base`. |
-| `repro.tests[].kind` | string | `proof`, `missing-on-base`, `acceptance`, `unchanged`, `regression`, or `unproven`. A strict native Python 1/0 replay is `unproven` pending runner-observed changed-line evidence. An import or attribute on base that names a function, class, variable or module added on head in that same importable module or class can record base exit 3. A 3/0 Python replay is also `unproven`. Older receipts can record such a proof as `missing-on-base` or omit `kind`. |
+| `repro.tests[].kind` | string | `proof`, `missing-on-base`, `acceptance`, `unchanged`, `regression`, `unproven`, `flaky`, or `unconfirmed`. `flaky` is a test that failed on base (exit 1) and passed on head, then did not fail again (any exit but 1: a pass, an error or a test that did not run) when the gate ran it once more in a second checkout of the same base, prepared the same way, so nothing the first run left in its checkout can change the second (tests share that second checkout, as they share the first): the failure is not repeatable, so it is never proof. `base_exit` keeps the first run's 1. `unconfirmed` is such a test whose second base run could not be set up or started (a sandbox, checkout or install error): the gate stops there, the check is `INCOMPLETE` or `FAIL` with that error, and the row keeps the CI merge gate from accepting this or any other unobserved test as a repro. Only a 1/0 test that runs a changed non-test line on head counts as `proof`; a 1/0 test that doesn't is `unproven`. A strict-run test that errors on base only because an import or attribute names a function, class, variable or module the head adds to non-test code, in that same importable module (package path up to the first folder without `__init__.py`, so namespace packages are not matched; a renamed module counts as new) or class (or a base class), has base exit 3; with a head pass that runs a changed line it is `missing-on-base` and counts as proof. Receipts from verifiers that could not observe Python lines record a strict native Python 1/0 or 3/0 replay as `unproven`; older receipts can omit `kind`. |
 | `repro.tests[].head_exit` | integer | The test's exit on the head commit. Proof requires 0 (passed). |
 | `repro.tests[].base_output` | string | The case's stdout and stderr on base, redacted with the step-trace redactor (private keys, JWTs, `token`/`secret`/`password`/`api_key` assignments, authorization headers, URL credentials, GitHub/AWS/Slack/OpenAI tokens, and secret-named environment values) and cut to one line of at most 1000 characters, head and tail kept. Only the first and last MiB of output are held, in memory. Absent in evidence from an older coldverify. |
-| `repro.tests[].head_output` | string | The same excerpt for the head run. For Bash cases, `base_output` omits script output and `head_output` records whether the in-process hook reported a changed-command hit. A reported hit leaves a 1/0 Bash replay `unproven` with `bash-observation-in-process`. |
-| `repro.tests[].commands` | array of strings | The exact base and head commands the gate ran for this case, shell-quoted. Native Python runs that side's Python and the verifier's `verify_repro.py --case` with the test file and name. Absent in evidence from an older coldverify. |
+| `repro.tests[].head_output` | string | The same excerpt for the head run. For a native Python case whose signed trace report names a changed line that ran inside a function, it starts with `Python trace (in-process observer): executed changed line FILE:LINE.` For Bash cases, `base_output` omits script output and `head_output` records whether a changed-command hit was observed. For Bash-only production changes, an observed hit on a changed executable line after a clean 1/0 replay qualifies as `proof`; for mixed or non-Bash changes, a reported hit leaves a 1/0 Bash replay `unproven` with `bash-observation-in-process`. |
+| `repro.tests[].commands` | array of strings | The exact base and head commands the gate ran for this case, shell-quoted. Native Python runs that side's Python and the verifier's `verify_repro.py --case` with the test file and name, and on head, when the change has Python lines to observe, the trace request path and parent-owned trace channel (`fd:<N>` on POSIX). Absent in evidence from an older coldverify. |
 | `repro.base` | string or null | Base commit SHA. For a PR merge checkout, this is its authenticated first parent. A stale event base must be its ancestor, and it must belong to the fetched `origin/<GITHUB_BASE_REF>` history. Full checkouts use that local ref without network access. |
 | `repro.head` | string or null | Exact PR head commit SHA, including when the checkout is a merge whose second parent must match it. |
 | `repro.host` | string | Host that ran the repro. |
@@ -625,9 +671,6 @@ prefix. Its schema is `$defs/result` in the same schema file.
 
 ## Example
 
-This receipt shows an earlier verifier that accepted Python hit reports. Current
-strict native Python replays record these exits as `unproven`.
-
 ```json
 {
   "schema_version": 10,
@@ -646,7 +689,7 @@ strict native Python replays record these exits as `unproven`.
   "procedure": [
     {"step": "coldverify", "command": "coldverify --ci"},
     {"step": "repro base tests/test_calc.py::Add.test_sum", "command": "/tmp/cold-repro-x/base-venv/bin/python /opt/coldverify/ci/verify_repro.py --case tests/test_calc.py Add.test_sum"},
-    {"step": "repro head tests/test_calc.py::Add.test_sum", "command": "/tmp/cold-repro-x/head-venv/bin/python /opt/coldverify/ci/verify_repro.py --case tests/test_calc.py Add.test_sum /tmp/cold-repro-x/changed-lines.json /tmp/cold-repro-x/hits-0.json"},
+    {"step": "repro head tests/test_calc.py::Add.test_sum", "command": "/tmp/cold-repro-x/head-venv/bin/python /opt/coldverify/ci/verify_repro.py --case tests/test_calc.py Add.test_sum /tmp/cold-repro-x/repro-head-y/trace-request fd:7"},
     {"step": "verify", "command": "bash /opt/coldverify/ci/fleet-verify.sh"}
   ],
   "artifacts": [
@@ -670,9 +713,9 @@ strict native Python replays record these exits as `unproven`.
     "result": "PASS",
     "tests": [{"name": "tests/test_calc.py::Add.test_sum", "base_exit": 1, "head_exit": 0, "kind": "proof",
                "base_output": "F ==== FAIL: test_sum (test_calc.Add.test_sum) ---- AssertionError: -1 != 5 ---- Ran 1 test in 0.000s FAILED (failures=1)",
-               "head_output": ". ---- Ran 1 test in 0.000s OK",
+               "head_output": "Python trace (in-process observer): executed changed line calc.py:2. . ---- Ran 1 test in 0.000s OK",
                "commands": ["/tmp/cold-repro-x/base-venv/bin/python /opt/coldverify/ci/verify_repro.py --case tests/test_calc.py Add.test_sum",
-                            "/tmp/cold-repro-x/head-venv/bin/python /opt/coldverify/ci/verify_repro.py --case tests/test_calc.py Add.test_sum /tmp/cold-repro-x/changed-lines.json /tmp/cold-repro-x/hits-0.json"]}],
+                            "/tmp/cold-repro-x/head-venv/bin/python /opt/coldverify/ci/verify_repro.py --case tests/test_calc.py Add.test_sum /tmp/cold-repro-x/repro-head-y/trace-request fd:7"]}],
     "base": "4b82e0c9d1f2a3b4c5d6e7f8091a2b3c4d5e6f70",
     "head": "079aa7c1f0e5d1e4b9a1c6f2d8e3b7a4c5d6e7f8",
     "host": "build-host",

@@ -39,6 +39,12 @@ def real_case(test):
     return isinstance(test, unittest.TestCase) and not hasattr(test, 'test_case')
 
 
+def case_id(test):
+    if isinstance(test, unittest.TestCase) and not callable(test.id):
+        return unittest.TestCase.id(test)
+    return test.id()
+
+
 class JUnitResult(unittest.TextTestResult):
     junit_dir = None
     junit_key = None
@@ -46,9 +52,12 @@ class JUnitResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.cases = {}
+        self.running_test = None
 
     def case(self, test):
-        return self.cases.setdefault(test.id(), {'outcome': None, 'message': '', 'subtest_passed': False, 'subtest_skips': []})
+        if test is self.running_test:
+            return self.running_case
+        return self.cases.setdefault(case_id(test), {'outcome': None, 'message': '', 'subtest_passed': False, 'subtest_skips': []})
 
     def outcome(self, test, outcome, message=''):
         case = self.case(getattr(test, 'test_case', test))
@@ -56,7 +65,8 @@ class JUnitResult(unittest.TextTestResult):
             case.update(outcome=outcome, message=message)
 
     def startTest(self, test):
-        self.case(test)
+        self.running_case = self.case(test)
+        self.running_test = test
         super().startTest(test)
 
     def addDuration(self, test, elapsed):
@@ -92,6 +102,7 @@ class JUnitResult(unittest.TextTestResult):
         if case['outcome'] is None and case['subtest_skips'] and not case['subtest_passed']:
             case.update(outcome='skipped', message=case['subtest_skips'][0])
         super().stopTest(test)
+        self.running_test = None
 
     def addUnexpectedSuccess(self, test):
         self.outcome(test, 'failure', 'unexpected success')

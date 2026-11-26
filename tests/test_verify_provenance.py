@@ -282,6 +282,19 @@ class RequireReceipt(unittest.TestCase):
                 code, line = self.require([self.run_id(5, self.head, claim=claim)], FAKE_GH_BODY=body)
                 self.assertNotIn('stale receipt block', line)
 
+    def test_receipt_matches_multiline_claim_across_line_endings_only(self):
+        for recorded in ('Adds two.\nKeeps one.', 'Adds two.\r\nKeeps one.'):
+            check = self.run_id(5, self.head, claim=recorded)
+            for current in ('Adds two.\nKeeps one.', 'Adds two.\r\nKeeps one.', 'Adds two.\r\nKeeps none.'):
+                with self.subTest(recorded=recorded, current=current):
+                    code, line = self.require([check], FAKE_GH_BODY=f'## Claim\r\n{current}')
+                    if current.endswith('Keeps none.'):
+                        self.assertEqual(code, 2, line)
+                        self.assertIn('receipt claim differs', line)
+                    else:
+                        self.assertEqual(code, 0, line)
+                        self.assertIn('COLDVERIFY RECEIPT PASS:', line)
+
     def test_a_pr_body_block_for_another_claim_or_tree_is_stale(self):
         wrong_tree = self.block(self.head).replace(self.tree(self.head), self.tree(self.parent))
         for body, reason in ((self.block(self.head, 'Adds three.'), 'its claim digest does not match the "## Claim" section'),

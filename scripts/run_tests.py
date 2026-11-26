@@ -100,7 +100,7 @@ def main():
     for line in (line for _, _, _, output, _ in results for line in output.splitlines()):
         if line.startswith('CANARY '):
             print(line)
-    print('Slowest tests:')
+    print(f'Slowest tests ({jobs} jobs):')
     for test, _, _, _, elapsed in sorted(results, key=lambda result: -result[4])[:10]:
         print(f'  {elapsed:6.1f}s  {test}')
     reasons = Counter(reason for _, _, counts, _, _ in results if counts for reason in counts['skip_reasons'])
@@ -110,7 +110,7 @@ def main():
     reasons.update(str(reason).encode('ascii', 'backslashreplace').decode() for _, reason in module_result.skipped)
     for reason, count in sorted(reasons.items()):
         print(f'Skipped {count}: {reason}')
-    print(f'Ran {total["run"]} tests in {time.monotonic() - started:.3f}s ({jobs} jobs)')
+    print(f'Ran {total["run"]} tests in {time.monotonic() - started:.3f}s')
     if missing:
         failed += 1
         print(f'FAILED: {len(missing)} of {len(tests)} discovered tests did not run: {", ".join(missing[:10])}')

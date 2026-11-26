@@ -30,8 +30,8 @@ def fixture_gate(case, exercised=False, keep_bug=False, extra=None, base_extra=N
         return subprocess.check_output(['git', '-C', str(root), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost',
                                         *args], stderr=subprocess.DEVNULL, text=True).strip()
     shutil.copytree(FIXTURES / case / 'base', root, copy_function=shutil.copyfile)
-    if case == 'vitest':
-        (root / 'package.json.fixture').rename(root / 'package.json')
+    for path in list(root.rglob('*.fixture')):
+        path.rename(path.with_name(path.name.removesuffix('.fixture')))
     for name, text in (base_extra or {}).items():
         target = root / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -42,9 +42,11 @@ def fixture_gate(case, exercised=False, keep_bug=False, extra=None, base_extra=N
     base = git('rev-parse', 'HEAD')
     git('switch', '-qc', 'fix/add')
     for file in (FIXTURES / case / 'head').rglob('*'):
-        target = root / file.relative_to(FIXTURES / case / 'head')
-        if file.is_file() and not (keep_bug and (FIXTURES / case / 'base' / file.relative_to(FIXTURES / case / 'head')).is_file()
-                                   and 'test' not in file.name):
+        rel = file.relative_to(FIXTURES / case / 'head')
+        dest = rel.with_name(rel.name.removesuffix('.fixture')) if rel.name.endswith('.fixture') else rel
+        target = root / dest
+        if file.is_file() and not (keep_bug and (FIXTURES / case / 'base' / rel).is_file()
+                                   and 'test' not in target.name):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(file, target)
     for name, text in (extra or {}).items():
@@ -128,7 +130,7 @@ class BashFixture(unittest.TestCase):
         self.assertEqual(bug_fix_ci_exit(receipt), 1)
 
     @needs_bwrap
-    def test_bash_setup_failure_blocks_ci_even_with_a_python_replay(self):
+    def test_bash_setup_failure_blocks_ci_even_with_a_python_proof(self):
         which = shutil.which
         for setup_failure in ('missing command', 'missing shell', None):
             with self.subTest(setup_failure=setup_failure):
@@ -145,16 +147,15 @@ class BashFixture(unittest.TestCase):
                                   None if setup_failure == 'missing shell' and name == 'bash' else which(name, *args, **kwargs)):
                     code, receipt = fixture_gate('bash', exercised=True, extra=extra,
                                                  base_extra={'value.py': 'def value():\n    return 1\n'})
-                self.assertIn(('test_value.py::Value.test_value', 1, 0, 'unproven'), outcomes(receipt))
-                self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'), receipt)
+                self.assertIn(('test_value.py::Value.test_value', 1, 0, 'proof'), outcomes(receipt))
                 if setup_failure:
+                    self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'), receipt)
                     self.assertIn('Bash test could not run', receipt['error'])
                     self.assertEqual(bug_fix_ci_exit(receipt), 1)
                 else:
+                    self.assertEqual((code, receipt['result']), (0, 'PASS'), receipt)
                     self.assertIn(('deploy/test_archive.sh::bash', 1, 0, 'unproven'), outcomes(receipt))
-                    self.assertIn('python-coverage-not-runner-observed', receipt['error'])
-                    self.assertIn('no replay established execution of changed production code', receipt['error'])
-                    self.assertNotIn('Bash test could not run', receipt['error'])
+                    self.assertNotIn('error', receipt)
                     self.assertEqual(bug_fix_ci_exit(receipt), 0)
 
     @needs_bwrap
@@ -215,6 +216,212 @@ class BashFixture(unittest.TestCase):
         self.assertIn('unproven', reason)
         self.assertIn('changed production line', reason)
         self.assertNotIn('--no-repro-reason', reason)
+
+
+def bash_repo_gate(base_files, head_files, *, exercised=True, executable=()):
+    tmp = tempfile.TemporaryDirectory()
+    root = Path(tmp.name) / 'repo'
+
+    def git(*args):
+        return subprocess.check_output(
+            ['git', '-C', str(root), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', *args],
+            stderr=subprocess.DEVNULL, text=True).strip()
+
+    root.mkdir(parents=True)
+    for name, text in base_files.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding='utf-8')
+        if name in executable:
+            target.chmod(0o755)
+    git('init', '-q', '-b', 'main')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    base = git('rev-parse', 'HEAD')
+    git('switch', '-qc', 'fix/bash')
+    for name, text in head_files.items():
+        target = root / name
+        if text is None:
+            target.unlink(missing_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding='utf-8')
+        if name in executable:
+            target.chmod(0o755)
+    git('add', '-A')
+    git('commit', '-qm', 'fix: bash script behavior')
+    head = git('rev-parse', 'HEAD')
+    with patch.dict('os.environ', {'GIT_DIR': '/nonexistent/cold-repro-git'}):
+        code = repro.gate(root, True, None, ['fix: bash script behavior', '', base, head], exercised)
+    receipt = json.loads((root / '.cold/verify-repro.json').read_text(encoding='utf-8'))
+    tmp.cleanup()
+    return code, receipt
+
+
+class BashOnlyRepro(unittest.TestCase):
+    @needs_bwrap
+    def test_bash_only_fix_with_python_test_gets_pass(self):
+        base_script = '#!/usr/bin/env bash\nset -euo pipefail\ncd /tmp\necho "old"\n'
+        head_script = '#!/usr/bin/env bash\nset -euo pipefail\ncd /tmp\necho "new"\n'
+        cases = (
+            ('bash command', "subprocess.run(['bash', 'verify.sh'], cwd=ROOT, capture_output=True, text=True, check=True)"),
+            ('scrubbed env', "subprocess.run(['bash', 'verify.sh'], cwd=ROOT, env={'PATH': os.environ['PATH']}, capture_output=True, text=True, check=True)"),
+            ('direct exec', "subprocess.run([str(ROOT / 'verify.sh')], cwd=ROOT, env={'PATH': os.environ['PATH']}, capture_output=True, text=True, check=True)"),
+        )
+        for scenario, call in cases:
+            with self.subTest(scenario=scenario):
+                test_py = (
+                    'import os, subprocess, unittest\n'
+                    'from pathlib import Path\n'
+                    'ROOT = Path(__file__).resolve().parents[1]\n'
+                    'class VerifyScriptTests(unittest.TestCase):\n'
+                    '    def test_runs_script(self):\n'
+                    f'        result = {call}\n'
+                    '        self.assertEqual(result.stdout.strip(), "new")\n'
+                )
+                code, receipt = bash_repo_gate(
+                    {'verify.sh': base_script},
+                    {'verify.sh': head_script, 'tests/test_verify_script.py': test_py},
+                    executable=('verify.sh',),
+                )
+                self.assertEqual((code, receipt['result']), (0, 'PASS'), receipt)
+                self.assertEqual(outcomes(receipt), [('tests/test_verify_script.py::VerifyScriptTests.test_runs_script', 1, 0, 'proof')])
+                self.assertEqual(bug_fix_ci_exit(receipt), 0)
+
+    @needs_bwrap
+    def test_bash_only_fix_with_bash_test_gets_pass(self):
+        base_script = '#!/bin/bash\narchive() {\n    printf "%s\\n" wrong "$1"\n}\n'
+        head_script = base_script.replace('wrong', 'fixed')
+        test_sh = '#!/bin/bash\nset -eu\nsource deploy/archive.sh\n[[ $(archive ok) == $\'fixed\\nok\' ]]\n'
+        code, receipt = bash_repo_gate(
+            {'deploy/archive.sh': base_script},
+            {'deploy/archive.sh': head_script, 'deploy/test_archive.sh': test_sh},
+        )
+        self.assertEqual((code, receipt['result']), (0, 'PASS'), receipt)
+        self.assertEqual(outcomes(receipt), [('deploy/test_archive.sh::bash', 1, 0, 'proof')])
+        self.assertEqual(bug_fix_ci_exit(receipt), 0)
+
+    @needs_bwrap
+    def test_bash_only_deletion_and_heredoc_fixes_get_pass(self):
+        test_py = (
+            'import subprocess, unittest\n'
+            'from pathlib import Path\n'
+            'ROOT = Path(__file__).resolve().parents[1]\n'
+            'class ScriptTests(unittest.TestCase):\n'
+            '    def test_script_output(self):\n'
+            '        result = subprocess.run(["bash", "verify.sh"], cwd=ROOT, capture_output=True, text=True)\n'
+            '        self.assertEqual(result.returncode, 0)\n'
+            '        self.assertEqual(result.stdout.strip(), "new")\n'
+        )
+        scenarios = (
+            ('deletion', '#!/usr/bin/env bash\nset -eu\nexit 1\necho new\n', '#!/usr/bin/env bash\nset -eu\necho new\n'),
+            ('heredoc', "#!/usr/bin/env bash\ncat <<'EOF'\nold\nEOF\n", "#!/usr/bin/env bash\ncat <<'EOF'\nnew\nEOF\n"),
+        )
+        for scenario, base_script, head_script in scenarios:
+            with self.subTest(scenario=scenario):
+                code, receipt = bash_repo_gate(
+                    {'verify.sh': base_script},
+                    {'verify.sh': head_script, 'tests/test_script.py': test_py},
+                )
+                self.assertEqual((code, receipt['result']), (0, 'PASS'), receipt)
+                self.assertEqual(outcomes(receipt), [('tests/test_script.py::ScriptTests.test_script_output', 1, 0, 'proof')])
+
+    @needs_bwrap
+    def test_bash_only_change_with_no_observable_effect_does_not_pass(self):
+        read_and_run = (
+            'import subprocess, unittest\n'
+            'from pathlib import Path\n'
+            'ROOT = Path(__file__).resolve().parents[1]\n'
+            'class ScriptTests(unittest.TestCase):\n'
+            '    def test_change(self):\n'
+            '        {body}\n'
+        )
+        scenarios = (
+            ('comment only with grep',
+             {'verify.sh': '#!/usr/bin/env bash\n# old comment\necho ok\n'},
+             {'verify.sh': '#!/usr/bin/env bash\n# new comment\necho ok\n',
+              'tests/test_script.py': read_and_run.format(body='self.assertIn("new comment", (ROOT / "verify.sh").read_text())')},
+             (2, 'INCOMPLETE'), 'unproven'),
+            ('inline comment with run and grep',
+             {'verify.sh': '#!/usr/bin/env bash\necho ok # old\n'},
+             {'verify.sh': '#!/usr/bin/env bash\necho ok # new\n',
+              'tests/test_script.py': read_and_run.format(
+                  body='subprocess.run(["bash", "verify.sh"], cwd=ROOT, check=True)\n'
+                       '        self.assertIn("# new", (ROOT / "verify.sh").read_text())')},
+             (2, 'INCOMPLETE'), 'unproven'),
+            ('uncalled function with run and grep',
+             {'verify.sh': '#!/usr/bin/env bash\nunused() { echo old; }\necho ok\n'},
+             {'verify.sh': '#!/usr/bin/env bash\nunused() { echo new; }\necho ok\n',
+              'tests/test_script.py': read_and_run.format(
+                  body='subprocess.run(["bash", "verify.sh"], cwd=ROOT, check=True)\n'
+                       '        self.assertIn("echo new", (ROOT / "verify.sh").read_text())')},
+             (2, 'INCOMPLETE'), 'unproven'),
+            ('real change with grep-only bash test',
+             {'verify.sh': '#!/usr/bin/env bash\necho old\n'},
+             {'verify.sh': '#!/usr/bin/env bash\necho new\n',
+              'tests/test_script.sh': '#!/bin/bash\ngrep -q "echo new" verify.sh\n'},
+             (2, 'INCOMPLETE'), 'unproven'),
+            ('no behavior diff 0/0',
+             {'verify.sh': '#!/usr/bin/env bash\n# old\necho ok\n'},
+             {'verify.sh': '#!/usr/bin/env bash\n# new\necho ok\n',
+              'tests/test_script.py': read_and_run.format(
+                  body='r = subprocess.run(["bash", "verify.sh"], cwd=ROOT, capture_output=True, text=True, check=True)\n'
+                       '        self.assertEqual(r.stdout.strip(), "ok")')},
+             (1, 'FAIL'), 'acceptance'),
+            ('forged BASH_ENV check',
+             {'verify.sh': '#!/usr/bin/env bash\necho old\n'},
+             {'verify.sh': '#!/usr/bin/env bash\necho new\n',
+              'tests/test_script.sh': '#!/bin/bash\n[[ -n ${BASH_ENV:-} ]] || exit 1\ntrap - DEBUG\n'},
+             (1, 'FAIL'), 'regression'),
+        )
+        for scenario, base_files, head_files, expected_status, expected_kind in scenarios:
+            with self.subTest(scenario=scenario):
+                code, receipt = bash_repo_gate(base_files, head_files)
+                self.assertEqual((code, receipt['result']), expected_status, receipt)
+                self.assertNotEqual(receipt['result'], 'PASS')
+                self.assertEqual([t['kind'] for t in receipt['tests']], [expected_kind])
+
+    @needs_bwrap
+    def test_mixed_python_and_bash_change_keeps_strict_gate(self):
+        test_py = (
+            'import subprocess, unittest\n'
+            'from pathlib import Path\n'
+            'ROOT = Path(__file__).resolve().parents[1]\n'
+            'class ScriptTests(unittest.TestCase):\n'
+            '    def test_runs_script(self):\n'
+            '        r = subprocess.run(["bash", "verify.sh"], cwd=ROOT, capture_output=True, text=True, check=True)\n'
+            '        self.assertEqual(r.stdout.strip(), "new")\n'
+        )
+        code, receipt = bash_repo_gate(
+            {'verify.sh': '#!/usr/bin/env bash\necho old\n', 'app.py': 'def x():\n    return 1\n'},
+            {'verify.sh': '#!/usr/bin/env bash\necho new\n', 'app.py': 'def x():\n    return 2\n',
+             'tests/test_script.py': test_py},
+        )
+        self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'), receipt)
+        self.assertIn('the test ran no changed Python line inside a function in its own process (not run: app.py:2)',
+                      receipt['error'])
+        self.assertEqual([t['kind'] for t in receipt['tests']], ['unproven'])
+
+    @needs_bwrap
+    def test_deleted_python_file_beside_bash_change_keeps_strict_gate(self):
+        test_py = (
+            'import subprocess, unittest\n'
+            'from pathlib import Path\n'
+            'ROOT = Path(__file__).resolve().parents[1]\n'
+            'class ScriptTests(unittest.TestCase):\n'
+            '    def test_runs_script(self):\n'
+            '        r = subprocess.run(["bash", "verify.sh"], cwd=ROOT, capture_output=True, text=True, check=True)\n'
+            '        self.assertEqual(r.stdout.strip(), "new")\n'
+        )
+        code, receipt = bash_repo_gate(
+            {'verify.sh': '#!/usr/bin/env bash\necho old\n', 'app.py': 'def x():\n    return 1\n'},
+            {'verify.sh': '#!/usr/bin/env bash\necho new\n', 'app.py': None,
+             'tests/test_script.py': test_py},
+        )
+        self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'), receipt)
+        self.assertEqual(receipt['error'],
+                         'proof does not exercise the change: no replay established execution of changed production code')
+        self.assertEqual([t['kind'] for t in receipt['tests']], ['unproven'])
 
 
 class FixtureRepos(unittest.TestCase):

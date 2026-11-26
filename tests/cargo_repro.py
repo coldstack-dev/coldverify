@@ -17,8 +17,8 @@ class CargoRepro(unittest.TestCase):
         helper = '\npub fn value() -> &\'static str {\n    include_str!("value.txt").trim()\n}\n'
         code, receipt = fixture_gate(
             'cargo', exercised=True,
-            base_extra={'src/lib.rs': (cargo / 'base/src/lib.rs').read_text() + helper, 'src/value.txt': 'old'},
-            extra={'src/lib.rs': (cargo / 'head/src/lib.rs').read_text() + helper, 'src/value.txt': 'new',
+            base_extra={'src/lib.rs': (cargo / 'base/src/lib.rs.fixture').read_text() + helper, 'src/value.txt': 'old'},
+            extra={'src/lib.rs': (cargo / 'head/src/lib.rs.fixture').read_text() + helper, 'src/value.txt': 'new',
                    'tests/add.rs': '#[test]\nfn adds() {\n    assert_eq!(calc::value(), "new");\n}\n'},
         )
         self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'), receipt)

@@ -3,7 +3,7 @@
 import sys
 import unittest
 
-from junit_unittest import JUnitResult, take_junit_environment
+from junit_unittest import JUnitResult, case_id, take_junit_environment
 
 
 class ExecutionResult(JUnitResult):
@@ -28,7 +28,7 @@ def main(starts):
     discovered = {}
     for start in starts:
         for test in cases(unittest.TestLoader().discover(start, pattern='test*.py')):
-            discovered.setdefault(test.id(), test)
+            discovered.setdefault(case_id(test), test)
     suite = unittest.TestSuite(discovered.values())
     result = unittest.TextTestRunner(verbosity=2, resultclass=ExecutionResult).run(suite)
     executed = result.testsRun - result.skipped_cases

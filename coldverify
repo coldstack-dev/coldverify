@@ -111,6 +111,11 @@ def parser():
     verify.add_argument('--deployed', type=deployed_target, metavar='URL_OR_HOST',
                         help='Run only the flows that read COLD_DEPLOYED_TARGET, once, against this live target, and write the receipt; '
                              'no repro or tests. The flows must only read from the target')
+    verify.add_argument('--stop-hook', action='store_true',
+                        help='For an agent Stop hook: exit 0 only when the last receipt in this checkout is PASS for the current '
+                             'commit and nothing is uncommitted or untracked; otherwise exit 2 with the reason on stderr, or exit 0 with a '
+                             'warning when the hook input says the turn was already continued (stop_hook_active). '
+                             'Reads local files only and runs no tests')
     verify.add_argument('--history', action='store_true',
                         help="Print how often each proof strategy gave each verdict per change type, from this clone's receipt archive")
     verify.add_argument('--base', type=commit_sha, metavar='SHA',
@@ -203,6 +208,9 @@ def run(args, cli, output=None):
     if args.trusted_suite is not None and any(value != cli.get_default(name) for name, value in vars(args).items()
                                               if name not in ('trusted_suite', 'json')):
         cli.error('--trusted-suite runs on its own')
+    if args.stop_hook and any(value != cli.get_default(name) for name, value in vars(args).items()
+                              if name not in ('stop_hook', 'json')):
+        cli.error('--stop-hook runs on its own')
     if args.host_receipt is not None:
         if any(value != cli.get_default(name) for name, value in vars(args).items()
                if name not in ('host_receipt', 'manifest', 'json')):
@@ -223,6 +231,10 @@ def run(args, cli, output=None):
         else:
             output['data'] = found
         return 0
+    if args.stop_hook:
+        sys.path.insert(0, str(ROOT / 'ci'))
+        import verify_stop
+        return verify_stop.run(Path.cwd())
     python, found = path_python()
     if found < PYTHON_FLOOR:
         floor = dotted(PYTHON_FLOOR)

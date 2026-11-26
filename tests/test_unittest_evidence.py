@@ -37,6 +37,16 @@ class UnittestEvidenceTest(unittest.TestCase):
             self.assertIn('GENERIC_EXECUTED_TESTS=1', result.stdout.splitlines())
             self.assertEqual(verify_trace.junit_totals(junit, 'k'), {'tests': 2, 'failures': 0, 'errors': 0, 'skipped': 1, 'unreadable': [], 'unsigned': []})
 
+    def test_discovery_keeps_distinct_tests_with_a_fixture_id(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / 'test_x.py').write_text(
+                'import unittest\nclass X(unittest.TestCase):\n    id = "fixture"\n'
+                '    def test_one(self):\n        pass\n    def test_two(self):\n        pass\n')
+            result = subprocess.run([sys.executable, str(RUNNER), '.', '.'], cwd=folder,
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('GENERIC_EXECUTED_TESTS=2', result.stdout.splitlines())
+
     def test_generic_detection_hides_the_key_from_project_installs(self):
         seen = []
 

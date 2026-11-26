@@ -174,9 +174,9 @@ grep -q 'return 2' value.py
         protected = self.strict_local_fixture()
         code = self.native_repro()
         repro = json.loads((self.repo / verify_flows.REPRO).read_text())
-        self.assertEqual((code, repro['result']), (2, 'INCOMPLETE'), repro)
+        self.assertEqual((code, repro['result']), (0, 'PASS'), repro)
         [test] = repro['tests']
-        self.assertEqual((test['base_exit'], test['head_exit'], test['kind']), (1, 0, 'unproven'))
+        self.assertEqual((test['base_exit'], test['head_exit'], test['kind']), (1, 0, 'proof'))
         self.assertIn('1 != 2', test['base_output'])
         self.assertEqual(protected.read_text(), 'verifier evidence')
 

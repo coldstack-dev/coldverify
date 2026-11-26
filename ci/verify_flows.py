@@ -92,7 +92,7 @@ def run_flow(flow, checkout, side, scratch, saved, extra=None, sandbox_root=None
         try:
             if sandbox_root is not None:
                 prefix = verify_repro.sandbox(sandbox_root, (checkout, home, produced), False,
-                                              optional_readable=(sys.prefix, sys.base_prefix))
+                                              optional_readable=(sys.prefix, sys.base_prefix), writable_tmp=False)
                 if verify_flow_systemd.needs_manager(flow):
                     code = verify_flow_systemd.run(prefix, flow, checkout, env, output, log.with_suffix('.exit'))
                 else:
@@ -112,6 +112,32 @@ def kept_member(member, path):
         return tarfile.data_filter(member, path)
     except tarfile.FilterError:
         return None
+
+
+def extract_back(archive, destination):
+    destination.mkdir(parents=True, exist_ok=True)
+    root = destination.resolve()
+    with tarfile.open(archive) as members:
+        for member in members.getmembers():
+            safe = kept_member(member, str(root))
+            if safe is None:
+                continue
+            rel = Path(safe.name)
+            if rel.is_absolute() or '..' in rel.parts:
+                continue
+            target = (root / rel).resolve()
+            if not target.is_relative_to(root):
+                continue
+            if safe.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if target == root:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = members.extractfile(safe)
+            if source is not None:
+                with source, target.open('wb') as output:
+                    shutil.copyfileobj(source, output)
 
 
 def run_remote(remote, flow, checkout, side, scratch, saved):
@@ -146,8 +172,7 @@ def run_remote(remote, flow, checkout, side, scratch, saved):
     try:
         if fetched.returncode:
             raise OSError(verify_repro.excerpt(fetched.stderr.decode(errors='replace')) or f'exit {fetched.returncode}')
-        with tarfile.open(archive) as members:
-            members.extractall(back, filter=kept_member)
+        extract_back(archive, back)
         recorded = int((back / 'exit').read_text().strip())
         if not (back / 'output.txt').is_file():
             raise OSError('output.txt is missing or not a regular file')
