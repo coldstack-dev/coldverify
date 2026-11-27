@@ -72,13 +72,24 @@ class UnittestEvidenceTest(unittest.TestCase):
             junit.mkdir()
             (Path(folder) / 'conftest.py').write_text('')
 
-            def pytest(arguments, capture=False):
+            def pytest(arguments, capture=False, env=None):
                 (junit / 'pytest.xml').write_text('<testsuite><testcase name="t"/></testsuite>')
                 return subprocess.CompletedProcess([], 0, '1 passed in 0.01s\n')
             run.side_effect = pytest
             self.assertEqual(generic_verify.python_tests(Path(folder), (str(junit), 'k')), (0, 1))
             self.assertEqual(run.call_args.args[0][-3:], ['pytest', '-q', f'--junit-xml={junit}/pytest.xml'])
             self.assertEqual(verify_trace.junit_totals(junit, 'k')['tests'], 1)
+
+    def test_bare_pytest_test_functions_select_pytest_without_any_pytest_config(self):
+        def make_venv_only(arguments):
+            if arguments[1:3] == ['-m', 'venv']:
+                subprocess.run(arguments, check=True)
+        with tempfile.TemporaryDirectory() as folder, patch.object(generic_verify, 'require', side_effect=make_venv_only), \
+                patch.object(generic_verify, 'run') as run:
+            (Path(folder) / 'test_calc.py').write_text('def test_add():\n    assert 1 + 1 == 2\n')
+            run.return_value = subprocess.CompletedProcess([], 0, '1 passed in 0.01s\n')
+            self.assertEqual(generic_verify.python_tests(Path(folder)), (0, 1))
+            self.assertEqual(run.call_args.args[0][-2:], ['pytest', '-q'])
 
 
 if __name__ == '__main__':

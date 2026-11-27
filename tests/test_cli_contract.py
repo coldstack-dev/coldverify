@@ -121,6 +121,15 @@ class CLIContract(unittest.TestCase):
                 self.assertEqual(json.loads(done.stdout), {'schema_version': 1, 'exit_code': expected})
                 self.assertIn(message, done.stderr)
 
+    def test_json_bare_run_without_a_verification_skill_names_the_reason(self):
+        git(self.root, 'init', '--quiet')
+        done = self.cli('--json')
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {'schema_version': 1, 'exit_code': 2,
+                                                  'reason': 'missing-verification-skill'})
+        self.assertIn('Missing project verification skill', done.stderr)
+        self.assertFalse((self.root / '.cold').exists())
+
     def test_json_history_reports_an_empty_archive(self):
         git(self.root, 'init', '--quiet')
         done = self.cli('--history', '--json')

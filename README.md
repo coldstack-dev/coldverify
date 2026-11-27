@@ -1,5 +1,22 @@
 # coldverify
-Coldverify: the verify engine behind ColdStack's verify gate
+
+"Tests pass" is not proof that a fix changed anything. Coldverify checks a code change the way a reviewer would: it
+reproduces the failure on the base commit, runs the change in a clean environment, and writes a receipt that says PASS,
+FAIL or INCOMPLETE with the evidence. It is for developers and coding agents who must show that a change does what it claims.
+
+```text
+## coldverify FAIL
+| check  | result | why                                                   |
+| claim  | PASS   | claim stated                                          |
+| repro  | FAIL   | repro tests did not fail on base and pass on head     |
+| tests  | PASS   | 42 tests ran fresh and passed                         |
+```
+
+No telemetry. Coldverify itself talks to GitHub (through `gh` to read the PR and post checks, and the GitHub API when
+`GITHUB_TOKEN` is set) and to the checkout's `origin` remote, which may be any git host, to fetch a missing base or head
+commit. Your test setup may download dependencies. Remote backends and `--deployed` reach only the hosts you name. The
+acceptance-criteria verifier sends the PR claim, the proof test names and the flow observations to the model provider
+you set up, and that model can read the base and head source.
 
 ## Install
 
@@ -36,6 +53,18 @@ python3 -m pip install .
 To pin it, check out an exact commit in the clone (`git checkout --detach <commit>`) before installing. Under the `cold` umbrella, its tool line is
 `coldverify https://github.com/coldstack-dev/coldverify.git python3 coldverify --help`.
 
+## First run
+
+1. In a Git repository with tests, run `coldverify --ci`. Without `.fleet/verify.sh` it finds the tests itself
+   (npm, pytest, unittest, Cargo or Go) and runs them in a fresh copy of the commit.
+2. Read `.cold/verify-receipt.json` (or `.cold/verify-receipt.md`). `result` is the verdict and `checks` says why.
+   Coldverify writes its receipt, trace and history under `.cold/` in that repository.
+3. Make a project verification skill with `skills/create-verification-skill/SKILL.md`. A bare `coldverify` exits 2
+   (`"reason": "missing-verification-skill"` with `--json`) until a `.<agent>/skills/verify-*/SKILL.md` exists.
+
+A first run without a claim or a PR is INCOMPLETE: pass `--claim 'what the change does'`, and run it on a branch whose
+base is `origin/main` so the repro has a base to compare with.
+
 ## Use GitHub Actions without Coldbox
 
 Run `coldverify init` in your Git checkout and commit the generated
@@ -53,7 +82,7 @@ supplied the flows.
 
 ## Run it as ColdStack's verify gate
 
-Run `coldverify` from the target checkout. Without `--ci` it first needs a project verification skill, a `.<agent>/skills/verify-*/SKILL.md` in the checkout made with `skills/create-verification-skill`, and exits 2 until one exists; `--ci` skips that step for scripted runs. It accepts every flag of ColdStack's verify gate (`--bug-fix`, `--no-repro-reason`, `--ci`, `--no-cache`, `--gate`, `--preview`/`--explain-skips`), so that gate can run `exec coldverify --compat ARGS`. When no runner is configured, the recipe and the repro run on this machine. A runner is configured when `COLD_VERIFY_HOST` is set or the checkout points at a GitHub repository of the optional policy file's `owner`. A checkout outside a Coldbox guest runs in a fresh Coldbox VM: `coldbox vm up` on this machine when `coldbox` is on `PATH`, otherwise over ssh on `COLD_VERIFY_HOST` (or the optional policy file's `coldbox_host`), whose Coldbox admission places the VM. The VM is deleted afterwards, on failure and interrupt too; one orphaned by an interrupted `vm up` is deleted by Coldbox's reaper after its TTL (2 h). If neither answers, the run is INCOMPLETE and names the host; it never falls back to this machine or to another runner. The run ships this checkout's `ci/` with it, so nothing else needs to be installed in the VM.
+[ColdStack](https://coldstack.dev) is a set of local-first developer tools for coding agents; its `cold verify` command runs Coldverify. Run `coldverify` from the target checkout. Without `--ci` it first needs a project verification skill, a `.<agent>/skills/verify-*/SKILL.md` in the checkout made with `skills/create-verification-skill`, and exits 2 until one exists; `--ci` skips that step for scripted runs. It accepts every flag of ColdStack's verify gate (`--bug-fix`, `--no-repro-reason`, `--ci`, `--no-cache`, `--gate`, `--preview`/`--explain-skips`), so that gate can run `exec coldverify --compat ARGS`. When no runner is configured, the recipe and the repro run on this machine. A runner is configured when `COLD_VERIFY_HOST` is set or the checkout points at a GitHub repository of the optional policy file's `owner`. A checkout outside a Coldbox guest runs in a fresh Coldbox VM: `coldbox vm up` on this machine when `coldbox` is on `PATH`, otherwise over ssh on `COLD_VERIFY_HOST` (or the optional policy file's `coldbox_host`), whose Coldbox admission places the VM. The VM is deleted afterwards, on failure and interrupt too; one orphaned by an interrupted `vm up` is deleted by Coldbox's reaper after its TTL (2 h). If neither answers, the run is INCOMPLETE and names the host; it never falls back to this machine or to another runner. The run ships this checkout's `ci/` with it, so nothing else needs to be installed in the VM.
 
 `COLD_VERIFY_BACKEND` overrides that choice for Linux checkouts. Both the repro and the suite then run on it, and the receipt records it as `environment.backend` and `environment.isolation`:
 
@@ -69,7 +98,7 @@ A backend that can't be started or reached makes the run `INCOMPLETE`, never `PA
 
 By default Coldverify is stricter than ColdStack's verify gate: a run is PASS only with a claim, at least one proof test that fails by assertion on base (exit 1) and passes on head (exit 0) with qualifying evidence that it ran changed production code (or a linked flow with base and head observations when there are no new or changed test cases), fresh steps, a real test count from JUnit XML that coldverify's test adapter signed, a verify recipe the change did not add, edit or delete (deleting every recipe is allowed) (see `docs/verify-trace.md`), no deleted test file or case, no added skip or xfail marker, no removed or changed assertion in a pre-existing test, and a PR `## Claim` that still matches the verified claim (`checks.tamper`, see `docs/verify-receipt.md`), and acceptance criteria that each have a covering proof test or observed flow (`checks.criteria`). An independent verifier writes those criteria from the claim and the base code only: `--builder-model MODEL` (repeat for each model that built the change) names the builders. When the run has a PR, the `Builder-Model: MODEL` lines anywhere in its description, `## Claim` included, must name the same models, or the criteria are INCOMPLETE before any model call; a `Builder-Model:` line alone never chooses a verifier, because the PR author writes it. For a regular strict run, the builder identity depends on whoever passes `--builder-model`. ColdStack's model router picks an `auditor/verifier` model that is none of them, and `codex exec` runs it read-only, once to derive the criteria and once, fresh, to link each one to the tests or flow observations that prove it. With the default route, a missing builder identity, `cold`, or `codex` leaves the criteria INCOMPLETE. Coldbox CI guests hold no model credential by design, so in a guest `checks.criteria` is always INCOMPLETE and points to the separate `coldverify criteria` check. That one result is the exception to the criteria rules above: it does not count toward a guest's verdict, and the verdict's reason then always contains `criteria not evaluated in a CI guest`, so a guest PASS never means criteria were covered (its shared evidence record stays `incomplete`, see `docs/evidence.md`). Outside a guest, criteria count as usual. Only a root-owned `/etc/coldbox/host` naming a listed host makes a guest; `COLDBOX_GUEST=0` can turn guest mode off but nothing in the environment can turn it on.
 
-A trusted host (not a CI job) makes that check with `coldverify --criteria-check PR [--publish-check]`: it reads the PR description and commits from GitHub, looks up the repository and PR number in the host's T3 orchestration database (`~/.t3/userdata/statev2.sqlite`, opened read-only), excludes the linked builder model, and returns INCOMPLETE before any model call if the record is missing, unreadable, or conflicting, takes the proof test names as untrusted input from the newest strict GitHub Actions receipt comment, which must end with a `<!-- coldverify repro: {json} -->` block matching the PR's base, head and claim (at most 200, and each file must exist inside the head snapshot), derives and links the criteria the same way, prints the result JSON and, with `--publish-check`, posts it as a `coldverify criteria` check run on the head (success only for PASS). `--publish-check` is refused in GitHub Actions and Coldbox guests. The check is informational: nothing may require or gate on it until #79 gives it a publisher other workflows cannot imitate. The host criteria check ignores `Builder-Model:` lines, including inside the claim. Run it under the host account that can read T3 state. Builder identity relies on the PR links the builder or operator records in that T3 instance. It applies to the whole PR. Threads linked to the same PR must agree on the builder model.
+A trusted host (not a CI job) makes that check with `coldverify --criteria-check PR [--publish-check]`: it reads the PR description and commits from GitHub, looks up the repository and PR number in the database of T3 Code, the agent app that records which model built each PR, (`~/.t3/userdata/statev2.sqlite`, opened read-only), excludes the linked builder model, and returns INCOMPLETE before any model call if the record is missing, unreadable, or conflicting, takes the proof test names as untrusted input from the newest strict GitHub Actions receipt comment, which must end with a `<!-- coldverify repro: {json} -->` block matching the PR's base, head and claim (at most 200, and each file must exist inside the head snapshot), derives and links the criteria the same way, prints the result JSON and, with `--publish-check`, posts it as a `coldverify criteria` check run on the head (success only for PASS). `--publish-check` is refused in GitHub Actions and Coldbox guests. The check is informational: nothing may require or gate on it until #79 gives it a publisher other workflows cannot imitate. The host criteria check ignores `Builder-Model:` lines, including inside the claim. Run it under the host account that can read T3 state. Builder identity relies on the PR links the builder or operator records in that T3 instance. It applies to the whole PR. Threads linked to the same PR must agree on the builder model.
 
 `--bug-fix` changes nothing because a repro is always required. Selected tests that pass on both sides are acceptance tests; identical non-zero exits are unchanged tests. Neither counts as proof. A test that fails on base and passes on head runs once more in a second checkout of the same base, prepared the same way; if it does not fail there again it is `flaky` and never proof, and without a proof the repro is FAIL. A strict Python 1/0 test is proof only when its replay process runs a changed non-test line inside a function, bound to the pinned head file and reported under a per-run signature (`docs/verify-trace.md`); otherwise it is `unproven`. If a new feature's test fails on base because it reads a name the head adds (base exit 3) and passes on head while running a changed line, it is `missing-on-base` and counts as proof. The tests run even when the repro fails. Any assertion failure on head, lost base pass, or unresolved base assertion failure makes the repro FAIL. Classifications appear in output and evidence. Steps are never reused unless `--cache` is given, and `--no-cache` overrides `--cache`. With `--cache`, a `normal`-risk change reuses the test run of a trusted PASS receipt (a Coldbox App `coldverify receipt` check run) only when its tree, recipe and environment hashes all match, and the receipt says `reused from <check run URL>`; a `high`-risk change always runs the suite fresh. Inside GitHub Actions or a Coldbox guest, strict `--cache` is refused (INCOMPLETE) because the CI suite must run fresh. Each strict run also appends a line to the clone's receipt archive, and `coldverify --history` shows which proof strategy produced which verdict for which change type (`docs/verify-receipt.md#archive`). The receipt's `suggestion` names the newest earlier PASS for the same paths and whether this run used its proofs; it never changes the verdict.
 
@@ -88,7 +117,8 @@ Other products read a strict run's verdict from `.cold/verify-evidence.json` in 
 ### JSON output
 
 Add `--json` to write a single object with `schema_version: 1` and
-`exit_code` to stdout. Help stays in plain text. Diagnostics and recipe
+`exit_code` to stdout. A bare run without a verification skill also
+has `"reason": "missing-verification-skill"`. Help stays in plain text. Diagnostics and recipe
 output go to stderr.
 Version, history, criteria, and host receipt commands include their
 structured output in `data` when available. Host integrations should
@@ -128,7 +158,7 @@ adapter runs offline with a minimal environment and no inherited credentials.
 Missing identity, a sandbox that cannot confine the adapter, and malformed
 replies produce an INCOMPLETE criteria check. This option supplies the
 standalone criteria check. The separate PR criteria service and high-risk
-sign-off use the ColdStack route.
+sign-off use ColdStack's model router with `codex exec`, as described above.
 
 ## Check a suite on a Coldbox host
 
@@ -153,6 +183,6 @@ python3 scripts/run_tests.py
 
 - Linux and macOS only, Python 3.12 or newer. Windows and WSL are refused.
 - A strict PASS needs evidence that covers the claim. Changes without a qualifying proof test or observed flow are FAIL or INCOMPLETE.
-- Acceptance criteria need the ColdStack and Codex route or a trusted standalone adapter.
+- Acceptance criteria need ColdStack's model router (`cold`) and the Codex CLI (`codex`), or a trusted standalone adapter.
 - The recipe runs as the same user as the verifier, so a hostile change can tamper with the verifier's outputs. Run it on code you are willing to execute, ideally in a disposable VM or container backend.
 - Remote backends (`ssh:`, `container:`, `coldbox`) need those tools installed and reachable; a backend that cannot start makes the run INCOMPLETE, never PASS.

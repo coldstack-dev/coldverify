@@ -1,6 +1,6 @@
 {
   "exclude": [
-    "AGENTS.md",
+    "MAINTAINING.md",
     "INVENTORY.md",
     ".github/workflows/",
     "ci/verification-platforms.json",
@@ -24,7 +24,7 @@
   "quickstart": [
     {
       "file": "README.md",
-      "line": 17,
+      "line": 34,
       "argv": [
         "python3",
         "coldverify",
@@ -33,7 +33,7 @@
     },
     {
       "file": "README.md",
-      "line": 33,
+      "line": 50,
       "argv": [
         "python3",
         "-m",
@@ -44,7 +44,7 @@
     },
     {
       "file": "README.md",
-      "line": 146,
+      "line": 176,
       "argv": [
         "python3",
         "-m",

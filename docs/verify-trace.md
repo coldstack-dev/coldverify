@@ -1,7 +1,8 @@
 # coldverify step trace
 
 `coldverify` writes `.cold/verify-trace.jsonl` in the repository root next to
-its normal output. Agents and Coldfix read this file instead of the long log.
+its normal output. Agents and log readers such as [Coldfix](https://github.com/coldstack-dev/coldfix), which
+turns repeated coding-agent mistakes into checks, read this file instead of the long log.
 The human output is unchanged. The latest-run file is replaced on every run.
 Each run also appends its rows
 to `.cold/verify-history.jsonl`, under a writer lock. Both files use the same

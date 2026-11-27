@@ -303,6 +303,8 @@ def run(args, cli, output=None):
     explicit = args.test_command is not None
     if not (args.ci or explicit) and not any(target.glob('.*/skills/verify-*/SKILL.md')):
         print('Missing project verification skill. Run create-verification-skill before coldverify.', flush=True)
+        if output is not None:
+            output['reason'] = 'missing-verification-skill'
         return 2
     import verify_receipt
     import verify_repro_transport

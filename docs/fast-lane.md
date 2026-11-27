@@ -10,8 +10,10 @@ Every CI run prints `coldverify environment: <sha256>`. The hash covers the gues
 ## Secret scan
 
 The scan runs release-check's `Scanner.file` over every file the pull request adds or changes. Coldbox supplies the
-scanner in a sibling `release-check` directory. Standalone clones and Python installs include a copy from
-[Coldrelease](https://github.com/coldstack-dev/coldrelease/blob/aa42a4730f3d0d65fd7a867f1c61649adf766237/release_check.py).
+scanner in a sibling `release-check` directory. Standalone clones and Python installs use the vendored copy in
+`ci/vendor/coldrelease/`: `release_check.py` and its MIT `LICENSE`, unchanged from
+[Coldrelease](https://github.com/coldstack-dev/coldrelease/blob/aa42a4730f3d0d65fd7a867f1c61649adf766237/release_check.py)
+at that commit. Update both files together from that repository and move the pinned commit here with them.
 It reports `secrets` findings on the lines the pull request adds. It also reports
 credential files, such as `*.pem`, when the pull request adds them. Private data such as host names is not reported,
 because these repositories are private.
@@ -42,7 +44,7 @@ scan. It suits folders of redacted snapshots.
 
 ## Lesson checks
 
-These run next to the secret scan and enforce the Coldfix lessons that a check can decide without judgment. Each failure line names the fix, and CI fails.
+These run next to the secret scan and enforce the lessons, recurring coding-agent mistakes collected by [Coldfix](https://github.com/coldstack-dev/coldfix), that a check can decide without judgment. Each failure line names the fix, and CI fails.
 
 | Lesson | Check | Fix |
 |---|---|---|
