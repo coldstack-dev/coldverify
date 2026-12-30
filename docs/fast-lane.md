@@ -23,7 +23,7 @@ because these repositories are private.
 | `Secret scan: PASS` | no unreviewed secret finding on an added line |
 | `FAIL: secret scan: <kind> in <path>:<line>` | a finding; the value is never printed, and CI fails |
 | `WARN: secret scan: <kind> in <path>:<line> ...` | a heuristic finding in a warn-only folder; CI does not fail |
-| `INCOMPLETE: secret scan could not run` | release-check is missing or broken, git failed, the warn-only list is invalid, or a line of the diff is longer than 1 MiB (`DIFF_LINE_LIMIT`); CI fails |
+| `INCOMPLETE: secret scan could not run` | release-check is missing or broken, git failed, the warn-only list is invalid, or a line of the diff is longer than 1 MiB (`DIFF_LINE_LIMIT`); CI fails. If `release_check.py` is missing, the next line lists the paths checked, relative to the coldverify folder |
 
 A diff line over 1 MiB is never read whole and never counted as scanned: both the secret scan and the lesson checks print `could not run: ValueError` and CI fails. There is no override. Keep such a line out of the pull request: pretty-print or split the file (a minified asset or a one-line lockfile), or generate it at build time instead of committing it. If it must be committed as one line, raising the cap is the owner's decision.
 
@@ -111,14 +111,33 @@ A change is docs only when all of these hold; anything else, or any git error, r
 Code that reads every `.md` file without naming the file or its folder (a whole-repository scan) is not caught. Such a
 miss shows on the push to main, which always runs the full suite.
 
-The pull request may say what kind of change it is with one `Claim-Type:` line (`bugfix`, `feature`, `refactor` or
-`docs`, lowercase). A second line, another value or a missing colon exits 2 (`COLDVERIFY CI INCOMPLETE`) before the suite. Without the
-line, the rules above apply unchanged. With a code type, the docs-only lane is never taken and everything runs;
-an explicit type only tightens the repro rule. `bugfix` needs bug-fix repro evidence whatever the title or branch says,
-`feature` needs a repro test of kind `missing-on-base` that exits 3 on base (missing only names the change adds) and 0
-on head, and `refactor` needs a changed test of kind `acceptance` that exits 0 on base and on head, with no regression,
-on top of the title and branch rule. With
-`Claim-Type: docs`:
+For a code claim, put the outcome in one nonempty `## Claim` section and set one
+`Claim-Type:` line to `bugfix`, `feature`, `refactor` or `config`. GitHub
+Actions uses the strict receipt's verdict for these PRs. Exit 0 means PASS,
+1 means FAIL and 2 means INCOMPLETE. A competing type line, an unknown value
+or a missing colon returns INCOMPLETE before the suite.
+
+- `bugfix` requires a repeatable assertion failure on base and a passing test
+  on head with the existing strict proof rules.
+- `feature` requires a new or changed test that finds only names the change
+  adds missing on base (exit 3), passes on head and exercises changed code.
+- `refactor` supports changes to regular Python files whose compiled code
+  matches base after removing source locations. A new or changed test must
+  pass on base and head and execute a changed Python line on head.
+- `config` supports edits to existing `.cfg`, `.ini`, `.json`, `.toml`, `.yaml`
+  and `.yml` files under `config/`, with new Python tests. Rebase onto the
+  current base commit first. On Linux, Coldverify runs the same test in the
+  same read-only head checkout with the base and head config bytes. A
+  qualifying test repeatedly fails with the base config and passes with
+  the head config.
+
+Non-bug-fix types must agree with the PR title, branch and description.
+Coldverify runs the full suite fresh and retains the claim, tamper, criteria
+and risk checks for typed code PRs. Untyped PRs retain the existing merge
+gate. On a push to main without a PR claim, GitHub Actions still gates on the
+fresh suite and declared flows. The receipt is INCOMPLETE without a claim.
+
+With `Claim-Type: docs`:
 
 - A change that is not docs only exits 2: `COLDVERIFY CI INCOMPLETE: the PR claims "Claim-Type: docs" but the change is
   not docs only`.

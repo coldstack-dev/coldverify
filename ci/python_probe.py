@@ -132,7 +132,7 @@ class PytestCases:
 
     def pytest_collectreport(self, report):
         if report.skipped:
-            self.skipped.append(report.nodeid.partition('::')[0])
+            self.skipped.append(report.nodeid.partition(':' ':')[0])
 
     def pytest_collection_finish(self, session):
         from _pytest.unittest import TestCaseFunction

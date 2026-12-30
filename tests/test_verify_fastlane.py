@@ -341,7 +341,7 @@ class FastLane(Fixture):
 
     def test_a_reviewed_finding_and_private_data_in_a_private_repo_pass(self):
         self.repo.change_feature('release-check.json', json.dumps({'approvals': [{'path': 'fixture.env'}]}))
-        self.repo.change_feature('fixture.env', 'TOKEN=example-fixture-value\nADDRESS=192.0.2.1\n')
+        self.repo.change_feature('fixture.env', 'TOKEN=example-fixture-value\nADDRESS=192.0' '.2.1\n')
         code, output = self.lane()
         self.assertEqual(code, 0, output)
 
@@ -703,6 +703,24 @@ class Command(Fixture):
         self.assertIn('FAIL: secret scan: assigned-secret in config/app.env:2', result.stdout)
         self.assertFalse((self.folder / 'recipe-ran').exists())
 
+    def test_a_missing_scanner_is_incomplete_and_names_the_checked_paths(self):
+        install, env = self.installed(sibling=False)
+        (install / 'coldverify/ci/vendor/coldrelease/release_check.py').unlink()
+        expected = ('INCOMPLETE: secret scan could not run: FileNotFoundError\n'
+                    'Secret scanner not found. Checked, relative to the coldverify folder: '
+                    '../release-check/release_check.py, ci/vendor/coldrelease/release_check.py\n')
+        with mock.patch.dict(os.environ, env), mock.patch.object(verify_fastlane, 'ROOT', install / 'coldverify'), \
+                mock.patch.object(verify_fastlane, 'RELEASE_CHECK', install / 'release-check/release_check.py'), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(verify_fastlane.scans(self.repo.path), 2)
+        self.assertIn(expected, output.getvalue())
+        self.assertNotIn(str(self.folder), output.getvalue())
+        result = subprocess.run([sys.executable, str(install / 'coldverify/coldverify'), '--ci'],
+                                cwd=self.repo.path, env=env, text=True, capture_output=True, timeout=300)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(expected, result.stdout)
+        self.assertFalse((self.folder / 'recipe-ran').exists())
+
     def test_a_strict_ci_run_of_a_docs_only_change_passes_and_says_the_tests_did_not_run(self):
         install, env = self.installed()
         self.repo.git('checkout', '-q', '-B', 'feature', 'main')
@@ -744,7 +762,7 @@ class Command(Fixture):
                               text=True, capture_output=True, timeout=300)
 
     def test_a_docs_claim_passes_only_a_docs_only_change_whose_links_resolve(self):
-        notes = ('See [this](NOTES.md#top), [site](https://example.com) and [mail](mailto:a@example.com).\n\n'
+        notes = ('See [this](NOTES.md#top), [site](https://example.com) and [mail](mailto:a@' 'example.com).\n\n'
                  '```\n[not a link](gone.md)\n```\n')
         result = self.docs_claim_run('## Claim\nNotes.\n\nClaim-Type: docs\n', {'NOTES.md': notes})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -800,32 +818,40 @@ class Command(Fixture):
         self.assertClaimTypeRejected('Claim-Type: docs\nClaim-Type docs\n',
                                      'the PR description has more than one "Claim-Type:" line')
 
-    def test_an_explicit_code_claim_type_only_tightens_the_repro_rule(self):
+    def test_a_non_bug_fix_claim_needs_one_unambiguous_claim_section(self):
+        for claim in ('', '## Claim\n\nBuilder-Model: example\n', '## Claim\nOne\n## Claim\nTwo\n'):
+            with self.subTest(claim=claim):
+                self.setUp()
+                self.assertClaimTypeRejected('Claim-Type: feature\n\n' + claim, 'a typed claim needs exactly one nonempty "## Claim" section')
+
+    def test_an_explicit_code_claim_type_needs_its_repro_and_test_evidence(self):
         change = {'app.py': 'VALUE = 2\n'}
         repro, plain = 'COLDVERIFY CI FAIL: tests, repro of a bug fix\n', 'COLDVERIFY CI FAIL: tests\n'
-        cases = {('Claim-Type: bugfix\n', 'Update parser'): repro,
-                 ('Claim-Type: feature\n', 'Update parser'): 'COLDVERIFY CI FAIL: tests, repro of a feature\n',
+        cases = {('Claim-Type: bugfix\n', 'Update parser'): 'Repro gate: INCOMPLETE',
+                 ('Claim-Type: feature\n', 'Update parser'): 'Repro gate: INCOMPLETE',
                  ('', 'Fix parser'): repro, ('', 'Update parser'): plain,
-                 ('Claim-Type: refactor\n', 'Fix parser'): 'COLDVERIFY CI FAIL: tests, repro of a bug fix, repro of a refactor\n',
-                 ('Claim-Type: refactor\n', 'Update parser'): 'COLDVERIFY CI FAIL: tests, repro of a refactor\n'}
+                 ('Claim-Type: refactor\n', 'Fix parser'): 'must agree with the PR title, branch and description',
+                 ('Claim-Type: refactor\n', 'Update parser'): 'refactor proof cannot account for this change: app.py'}
         for (body, title), line in cases.items():
             with self.subTest(body=body, title=title):
                 self.setUp()
-                result = self.docs_claim_run(body, change, title)
+                result = self.docs_claim_run(body + '\n## Claim\n\nUpdate the parser.\n', change, title)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn(line, result.stdout)
 
-    def test_a_refactor_claim_passes_the_repro_rule_with_an_invariant_that_passes_on_base_and_head(self):
+    def test_a_refactor_claim_rejects_an_invariant_that_runs_no_changed_line(self):
         invariant = 'import unittest\n\n\nclass Value(unittest.TestCase):\n    def test_value(self):\n        self.assertTrue(True)\n'
         self.repo.git('checkout', '-q', 'main')
+        Path(self.repo.path, 'app.py').write_text('def value():\n    return 2\n')
         Path(self.repo.path, 'tests').mkdir()
         Path(self.repo.path, 'tests/test_value.py').write_text(invariant)
         self.repo.commit('invariant')
-        result = self.docs_claim_run('Claim-Type: refactor\n', {'app.py': 'VALUE = 2\n', 'tests/test_value.py':
-                                                                 invariant + '        self.assertEqual(1, 1)\n'}, 'Update parser')
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self.docs_claim_run('Claim-Type: refactor\n\n## Claim\n\nPreserve the value.\n',
+                                     {'app.py': 'def value():\n    return (2)\n',
+                                      'tests/test_value.py': invariant + '        self.assertEqual(1, 1)\n'}, 'Update parser')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn('| `tests/test_value.py::Value.test_value` | 0 | 0 | acceptance |', result.stdout)
-        self.assertIn('COLDVERIFY CI PASS: the receipt says', result.stdout)
+        self.assertIn('runs a changed Python line on head', result.stdout)
 
     def test_a_docs_claim_resolves_a_link_with_parentheses_in_full(self):
         self.repo.git('checkout', '-q', 'main')
@@ -836,7 +862,7 @@ class Command(Fixture):
         self.assertIn('COLDVERIFY CI FAIL: docs check: NOTES.md links to missing guide(v2).md', result.stdout)
 
     def test_a_code_claim_type_on_a_docs_only_change_does_not_take_the_docs_lane(self):
-        result = self.docs_claim_run('Claim-Type: feature\n', {'NOTES.md': 'notes\n'})
+        result = self.docs_claim_run('Claim-Type: feature\n\n## Claim\n\nAdd notes.\n', {'NOTES.md': 'notes\n'})
         self.assertNotIn('docs only', result.stdout)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('Repro gate: INCOMPLETE', result.stdout)

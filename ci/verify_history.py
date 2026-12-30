@@ -12,7 +12,7 @@ ARCHIVE = Path('coldverify/receipts.jsonl')
 ARCHIVE_SCHEMA = 1
 ARCHIVE_BYTES = 1024 * 1024
 RESULTS = ('PASS', 'FAIL', 'INCOMPLETE')
-STRATEGIES = ('repro', 'missing-on-base', 'flow')
+STRATEGIES = ('repro', 'missing-on-base', 'invariant', 'flow')
 DOC_SUFFIXES = ('.md', '.rst', '.txt', '.adoc')
 TEST_FOLDERS = ('test', 'tests', '__tests__', 'spec')
 
@@ -44,7 +44,7 @@ def changed_paths(root, repro):
 
 
 def proofs(receipt, proved):
-    found = [{'strategy': test['kind'] if test.get('kind') == 'missing-on-base' else 'repro', 'name': test['name']}
+    found = [{'strategy': test['kind'] if test.get('kind') in ('missing-on-base', 'invariant') else 'repro', 'name': test['name']}
              for test in (receipt.get('repro') or {}).get('tests', []) if proved(test)]
     found += [{'strategy': 'flow', 'name': flow['name']}
               for flow in (receipt.get('flows') or {}).get('flows', []) if flow.get('kind') == 'proof']

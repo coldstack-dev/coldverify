@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -487,6 +488,118 @@ class ColdboxBackendHost(unittest.TestCase):
         _, result = self.run_in_vm('exit 4')
         self.assertEqual(result.returncode, 4)
         self.assertEqual(self.calls_made(), ['coldbox vm up', 'coldbox vm exec', 'coldbox vm exec', 'coldbox vm down'])
+
+
+CEILING = 'coldbox: the host is at its job VM ceiling; try again when a job finishes\n'
+VM_MAX = 'coldbox: 6 ad-hoc VM(s) already running, the limit in /etc/coldbox/vm-max; coldbox vm down one first\n'
+RANKING = 'coldbox: least-load ranking: \n'
+NO_MEMORY = "coldbox: no room for a job VM: memory ({'ceiling': 3, 'memory': -1, 'load': 13})\n"
+POOL = 'coldbox: storage pool cbx has 10 GiB free after 2 worker disk commitment(s), below one 40 GiB root disk plus a 10 GiB reserve'
+POOL_BUSY = POOL + '; run coldbox reap, or reinstall with a larger COLDBOX_POOL_SIZE\n'
+POOL_STARTING = POOL + (' (40% used, 90% with VMs still starting, limit 50%); wait for the 2 VM(s) still starting, which hold '
+                        '80 GiB until they are ready, then retry; coldbox vm up --wait SECONDS retries for you\n')
+POOL_FULL = POOL + ' (80% used, 90% with VMs still starting, limit 50%); run coldbox reap, delete unused instances and images\n'
+POOL_RECORD = '{"schema": "coldbox.storage-refusal/v1", "host": "builder-a", "temporary": true}\n'
+
+
+class ColdboxCapacity(unittest.TestCase):
+    def shell(self, *starts, node=(0, 'guest\n', '')):
+        """Open a shell on a Coldbox whose vm up gives these answers in turn, the last one for good."""
+        self.calls, self.sleeps, self.timeouts, self.now = [], [], [], 0
+        starts = list(starts)
+
+        def run(command, **options):
+            self.calls.append(command[2])
+            if command[2] == 'up':
+                self.timeouts.append(options['timeout'])
+            given = {'up': starts[0], 'exec': node, 'down': (0, '', '')}[command[2]]
+            if command[2] == 'up' and len(starts) > 1:
+                starts.pop(0)
+            if isinstance(given, Exception):
+                raise given
+            return subprocess.CompletedProcess(command, *given)
+
+        def sleep(seconds):
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+        clock = types.SimpleNamespace(monotonic=lambda: self.now, sleep=sleep)
+        with patch.object(verify_backend.shutil, 'which', return_value='/usr/local/bin/coldbox'), \
+                patch.object(verify_backend.subprocess, 'run', run), patch.object(verify_backend, 'time', clock), \
+                patch('sys.stderr', new_callable=io.StringIO) as self.stderr:
+            try:
+                with verify_backend.shell('coldbox') as (_, host):
+                    return host
+            except verify_backend.Unavailable as error:
+                return str(error)
+
+    def test_a_capacity_refusal_is_asked_again_until_a_vm_starts(self):
+        for name, refusal in {
+            'one host': NO_MEMORY + RANKING + CEILING,
+            'a full host, then one without memory': RANKING + VM_MAX + NO_MEMORY + RANKING + CEILING,
+            'disks still being claimed, then no memory': POOL_BUSY + RANKING + CEILING + NO_MEMORY + RANKING + CEILING,
+            'a full host, then disks still being claimed': RANKING + VM_MAX + POOL_BUSY + RANKING + CEILING,
+            'a peer refused too': NO_MEMORY + RANKING + NO_MEMORY + RANKING + CEILING + CEILING,
+            'newer Coldbox': NO_MEMORY + RANKING + 'coldbox: the host has no room for another job VM; try again later\n',
+            'newer Coldbox, disks still being claimed': POOL_RECORD + RANKING + POOL_STARTING,
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.shell((1, '', refusal), (1, '', refusal), (0, 'cbx-test\n', '')), 'guest')
+                self.assertEqual(self.calls, ['up', 'up', 'up', 'exec', 'down'])
+                self.assertEqual(self.sleeps, [verify_backend.POLL_SECONDS] * 2)
+                self.assertEqual(self.stderr.getvalue().count('has no room for a VM'), 1)
+
+    def test_waiting_for_room_stops_at_the_time_limit_without_cutting_a_start_short(self):
+        with patch.object(verify_backend, 'POLL_LIMIT', 40):
+            self.assertIn('at its job VM ceiling', self.shell((1, '', NO_MEMORY + RANKING + CEILING)))
+        self.assertEqual(self.sleeps, [15, 15, 10])
+        self.assertEqual((self.calls, self.timeouts), (['up'] * 4, [600] * 4))
+
+    def test_any_other_failed_start_is_not_asked_again(self):
+        refusal = NO_MEMORY + RANKING + CEILING
+        for name, start in {
+            'an unknown line before the refusal': (1, '', 'ssh: connect to host builder-a port 22: Connection timed out\n' + refusal),
+            'an unknown line after the refusal': (1, '', refusal + 'client_loop: send disconnect: Broken pipe\n'),
+            'a warm VM was started and deleted': (1, '', 'coldbox: deleted warm VM cbx-1: no answer; starting a new one\n' + refusal),
+            'a name with the refusal': (1, 'cbx-test\n', refusal),
+            'a lost connection': (255, '', refusal),
+            'a failed start': (125, '', refusal),
+            'a name nobody read': (125, '', 'coldbox: VM start failed: could not deliver its name, cbx-1: Broken pipe\n'),
+            'an old argument parser': (2, '', 'coldbox: error: unrecognized arguments: --here\n'),
+            'a reserved host': (1, '', 'coldbox: this host is the CI primary in ci-hosts; run ad-hoc VMs on another host\n'),
+            'no VMs allowed': (1, '', RANKING + VM_MAX.replace('6 ad-hoc', '0 ad-hoc')),
+            'a full pool nothing is waiting on': (1, '', POOL_BUSY.replace(' after 2 worker disk commitment(s)', '') + RANKING + CEILING),
+            'a pool that is really full': (1, '', POOL_RECORD + RANKING + POOL_FULL),
+            'details without a refusal': (1, '', NO_MEMORY + RANKING),
+            'silence': (1, '', ''),
+            'a timeout': subprocess.TimeoutExpired('coldbox', 600),
+            'no coldbox': FileNotFoundError('coldbox'),
+        }.items():
+            with self.subTest(name):
+                self.assertIn('the coldbox backend gave no answer: ', self.shell(start, (0, 'cbx-test\n', '')))
+                self.assertEqual((self.calls, self.sleeps), (['up'], []))
+
+    def test_a_started_vm_is_never_asked_for_again(self):
+        self.assertEqual(self.shell((0, 'cbx-test\n', '')), 'guest')
+        self.assertEqual((self.calls, self.sleeps, self.stderr.getvalue()), (['up', 'exec', 'down'], [], ''))
+        self.assertIn('gave no answer', self.shell((0, 'cbx-test\n', ''), node=(1, '', RANKING + CEILING)))
+        self.assertEqual((self.calls, self.sleeps), (['up', 'exec', 'down'], []))
+
+    def test_a_start_that_fails_after_a_refusal_is_reported_and_not_asked_again(self):
+        self.assertEqual(self.shell((1, '', NO_MEMORY + RANKING + CEILING), (125, '', 'coldbox: VM agent not ready after restarts\n'),
+                                    (0, 'cbx-test\n', '')),
+                         'the coldbox backend gave no answer: coldbox: VM agent not ready after restarts')
+        self.assertEqual((self.calls, self.sleeps), (['up', 'up'], [verify_backend.POLL_SECONDS]))
+
+    def test_a_command_that_fails_in_a_vm_started_after_a_refusal_is_reported_and_not_run_again(self):
+        late = subprocess.TimeoutExpired(['coldbox', 'vm', 'exec', 'cbx-test', '--', 'sh', '-c', 'uname -n'], 600)
+        for name, node, reported in (('the VM agent stopped', (1, '', 'Error: VM agent is not currently running\n'),
+                                      'Error: VM agent is not currently running'),
+                                     ('the command never finished', late, str(late))):
+            with self.subTest(name):
+                self.assertEqual(self.shell((1, '', NO_MEMORY + RANKING + CEILING), (0, 'cbx-test\n', ''), node=node),
+                                 'the coldbox backend gave no answer: ' + reported)
+                self.assertEqual((self.calls, self.sleeps), (['up', 'up', 'exec', 'down'], [verify_backend.POLL_SECONDS]))
 
 
 class ColdboxApi(unittest.TestCase):

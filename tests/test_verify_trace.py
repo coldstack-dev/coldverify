@@ -207,6 +207,13 @@ class VerifyTrace(unittest.TestCase):
         self.assertIn('Authorization: Bearer [REDACTED]', excerpt)
         self.assertIn('https://[REDACTED]@localhost', excerpt)
 
+    def test_redact_hides_every_token_in_a_long_word(self):
+        start, part, key = 'ey' + 'J' + 'a' * 10, '.' + 'b' * 10, 'gh' + 'p_' + 'c' * 20
+        self.assertEqual(verify_trace.redact(f'x-{start}-{start}{part}{part} {start}-{key} {start}{part}', {}),
+                         f'x-[REDACTED] {start}-[REDACTED] {start}{part}')
+        self.assertEqual(verify_trace.redact('a.my-token.b = "c d" --x-api_key-y:z', {}),
+                         'a.my-token.b = [REDACTED] --x-api_key-y:[REDACTED]')
+
     def test_redact_hides_secret_environment_values_and_private_keys(self):
         text = 'saw plainvalue123 in output\n-----BEGIN PRIVATE ' 'KEY-----\nMIIB\n-----END PRIVATE KEY-----\nok'
         redacted = verify_trace.redact(text, {'SECRET_THING': 'plainvalue123', 'PATH': '/usr/bin/output'})

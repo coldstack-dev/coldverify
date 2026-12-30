@@ -22,6 +22,7 @@ import npm_content_cache
 import verify_backend
 import verify_cache
 import verify_policy
+from verify_policy import git_environment, repository, runs_locally
 import windows_lane
 from verify_context import SuitePhase, coldbox_guest, record_backend, record_run_context, record_snapshot
 
@@ -33,39 +34,6 @@ REMOTE_EXECUTION_ABORTED = 75
 
 class RecipeFailed(subprocess.CalledProcessError):
     pass
-
-
-def git_environment():
-    return {key: value for key, value in os.environ.items() if key not in
-            ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
-             'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES')}
-
-
-def repository(directory):
-    if os.environ.get('GITHUB_REPOSITORY'):
-        return os.environ['GITHUB_REPOSITORY']
-    inside = subprocess.run(['git', '-C', str(directory), 'rev-parse', '--is-inside-work-tree'],
-                            text=True, capture_output=True, check=False, env=git_environment())
-    if inside.stdout.strip() != 'true':
-        raise RuntimeError('repository identity is unknown without a Git checkout; set GITHUB_REPOSITORY=owner/name')
-    result = subprocess.run(['git', '-C', str(directory), 'config', '--get-regexp', r'^remote\..*\.url$'],
-                            text=True, capture_output=True, check=False, env=git_environment())
-    fallback = ''
-    for line in result.stdout.splitlines():
-        fields = line.split(maxsplit=1)
-        if len(fields) == 2:
-            match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com(?:\:22)?/)(' + verify_policy.REPOSITORY + r'?)(?:\.git)?', fields[1])
-            if match:
-                repo = match[1]
-                if verify_policy.linux_repository(repo) or verify_policy.macos_repository(repo):
-                    return repo
-                if not fallback and verify_policy.linux_runner_repository(repo):
-                    fallback = repo
-    return fallback
-
-
-def runs_locally(repo):
-    return not os.environ.get('COLD_VERIFY_HOST') and not verify_policy.linux_runner_repository(repo) and not verify_policy.macos_repository(repo)
 
 
 def native_host():
@@ -339,16 +307,11 @@ def main():
         if args.export:
             snapshot(directory, args.export.resolve())
             return 0
+        if args.platform:
+            print(verify_policy.platform_for(directory))
+            return 0
         repo = repository(directory)
         linux = verify_policy.linux_repository(repo)
-        if args.platform:
-            if verify_policy.macos_repository(repo):
-                print('macos')
-            elif linux:
-                print('linux')
-            else:
-                print('local' if runs_locally(repo) else 'linux-generic')
-            return 0
         generic = args.generic or (not linux and verify_policy.linux_runner_repository(repo))
         if not linux and not generic:
             raise RuntimeError('INCOMPLETE: repository has no approved Linux exception')

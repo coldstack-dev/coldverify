@@ -1,5 +1,7 @@
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 PLATFORMS = Path(__file__).resolve().parent / 'verification-platforms.json'
@@ -45,3 +47,45 @@ def linux_runner_repository(repo):
     owner = verification_policy().get('owner')
     return (owner is not None and re.fullmatch(REPOSITORY, repo) is not None
             and repo.split('/')[0].casefold() == owner.casefold() and not macos_repository(repo))
+
+
+def git_environment():
+    return {key: value for key, value in os.environ.items() if key not in
+            ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
+             'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES')}
+
+
+def repository(directory):
+    if os.environ.get('GITHUB_REPOSITORY'):
+        return os.environ['GITHUB_REPOSITORY']
+    inside = subprocess.run(['git', '-C', str(directory), 'rev-parse', '--is-inside-work-tree'],
+                            text=True, capture_output=True, check=False, env=git_environment())
+    if inside.stdout.strip() != 'true':
+        raise RuntimeError('repository identity is unknown without a Git checkout; set GITHUB_REPOSITORY=owner/name')
+    result = subprocess.run(['git', '-C', str(directory), 'config', '--get-regexp', r'^remote\..*\.url$'],
+                            text=True, capture_output=True, check=False, env=git_environment())
+    fallback = ''
+    for line in result.stdout.splitlines():
+        fields = line.split(maxsplit=1)
+        if len(fields) == 2:
+            match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com(?:\:22)?/)(' + REPOSITORY + r'?)(?:\.git)?', fields[1])
+            if match:
+                repo = match[1]
+                if linux_repository(repo) or macos_repository(repo):
+                    return repo
+                if not fallback and linux_runner_repository(repo):
+                    fallback = repo
+    return fallback
+
+
+def runs_locally(repo):
+    return not os.environ.get('COLD_VERIFY_HOST') and not linux_runner_repository(repo) and not macos_repository(repo)
+
+
+def platform_for(directory):
+    repo = repository(directory)
+    if macos_repository(repo):
+        return 'macos'
+    if linux_repository(repo):
+        return 'linux'
+    return 'local' if runs_locally(repo) else 'linux-generic'

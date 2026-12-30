@@ -29,6 +29,10 @@ class NotEligible(Exception):
     pass
 
 
+class ScannerMissing(FileNotFoundError):
+    pass
+
+
 def files_digest(digest, folder):
     folder = Path(folder)
     if not folder.is_dir():
@@ -121,9 +125,11 @@ def scan_base(root, pull):
 
 
 def load_release_check():
-    scanner = RELEASE_CHECK
-    if not scanner.is_file():
-        scanner = ROOT / 'ci' / 'vendor' / 'coldrelease' / 'release_check.py'
+    scanners = (RELEASE_CHECK, ROOT / 'ci' / 'vendor' / 'coldrelease' / 'release_check.py')
+    scanner = next((path for path in scanners if path.is_file()), None)
+    if scanner is None:
+        raise ScannerMissing('Secret scanner not found. Checked, relative to the coldverify folder: '
+                             + ', '.join(os.path.relpath(path, ROOT) for path in scanners))
     spec = importlib.util.spec_from_file_location('release_check', scanner)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -216,6 +222,9 @@ def scan_secrets(root, base, head='HEAD'):
 def secret_scan(root, pull):
     try:
         hits, warnings = scan_secrets(root, scan_base(root, pull))
+    except ScannerMissing as error:
+        print(f'INCOMPLETE: secret scan could not run: FileNotFoundError\n{error}', flush=True)
+        return 2
     except Exception as error:
         print(f'INCOMPLETE: secret scan could not run: {type(error).__name__}', flush=True)
         return 2

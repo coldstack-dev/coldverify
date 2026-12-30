@@ -316,9 +316,21 @@ that is guaranteed free of secrets.
    command text, expanded values, stdout, and stderr for Bash tests.
    Go, Rust and JavaScript tests are selected too, one top-level test at a
    time: `go test -run` next to `go.mod`, `cargo test --test` for files directly
-   in a crate's `tests/`, and `jest -t` (when `package.json` names jest) or
-   `node --test --test-name-pattern` next to `package.json`. A JavaScript test
-   is red only on an assertion failure. In strict mode, a Go 1/0 case counts
+   in a crate's `tests/`, `playwright test --grep` for a file that imports
+   `@playwright/test` (when `package.json` names it), and `jest -t` (when
+   `package.json` names jest) or `node --test --test-name-pattern` next to
+   `package.json`. A JavaScript test is red only on an assertion failure. A
+   Playwright case runs with an anchored filter on its own file, and its
+   report must name that file and test, as a top-level spec on the line of
+   its `test(` declaration. A nested `describe` case with the same title
+   never counts. Entries for that one declaration from several browser
+   projects are judged together, so every project must agree. It is red only when every result of
+   its one selected spec fails on an `expect` or `AssertionError`; a skip,
+   timeout, second matching spec or result from another file makes it
+   unrunnable. When `go`, `cargo` or `node` is not on `PATH`, or the npm
+   install that should provide the runner fails, the repro is `INCOMPLETE`.
+   Reports, coverage files and replay output larger than 16 MiB, or that are
+   symlinks or not regular files, are unusable evidence. In strict mode, a Go 1/0 case counts
    as proof when its coverage exceeds the zero-test control for a block that
    overlaps a changed production line. Blank lines and comments do not count.
    For Cargo, strict mode compares the passing integration test's Rust
@@ -331,12 +343,34 @@ that is guaranteed free of secrets.
    those tools to exercise the real Cargo fixture.
    Node and Jest compare coverage from the passing head case with the same file run with
    zero cases selected. The repro receipt records a changed JavaScript line
-   reached by the selected case. Without that evidence, a 1/0 replay is
+   reached by the selected case. Only `.js`, `.mjs` and `.cjs` lines count, and
+   only while the file holds the head commit's bytes and carries no
+   `sourceMappingURL`. Other changed files are never credited, and a Git path
+   is always matched literally, so a changed line counts only for its own file.
+   Coldverify opens the head checkout before any replay runs. It then opens
+   every folder from that checkout down to each changed file and to the test's
+   package, and the file itself, one name at a time without following symlinks.
+   Each must still be the one at its path, and each file must have one hard
+   link and the head commit's bytes. Otherwise no mode changes and the case
+   stays `unproven`. Those files and folders are then read-only for the traced
+   runs. Any change to their bytes, inode, mode, size, mtime or ctime leaves
+   the case `unproven`, even when the bytes or folders are restored. Modes are
+   changed and restored through those descriptors, so a path swapped
+   for a symlink never changes its target. The traced Jest
+   runs use Coldverify's own Jest config with no transforms, so the
+   repository's Jest config, presets and transforms never decide a coverage
+   position. That config instruments only the changed files above, so a source
+   map in another module cannot move its hits onto them. Jest therefore never credits changed TypeScript or JSX lines, and
+   a JavaScript test that needs the repository's Jest config stays
+   `unproven`. Jest ignores
+   deletion-only hunks, so an unchanged neighbouring line never counts. Without
+   that evidence, a 1/0 replay is `unproven`.
+   Playwright has no changed-line tracer, so its strict 1/0 replay is always
    `unproven`.
    `--compat` accepts a 1/0 replay without coverage.
-   To run the strict Jest fixture with npm access, run
-   `python3 -m unittest -v test_verify_repro_languages.FixtureRepos.check_strict_jest_records_the_changed_javascript_line`
-   from `tests/`.
+   To run the strict fixtures on real Jest with npm access, run each
+   `check_strict_jest_*` method by name from `tests/`, for example
+   `python3 -m unittest -v test_verify_repro_languages.FixtureRepos.check_strict_jest_records_the_changed_javascript_line`.
    For a package that declares Vitest, Coldverify runs the selected named test
    on base and head using the package's prepared `node_modules`. To prove a
    changed line ran on head, it compares coverage with the same file collected
@@ -383,9 +417,9 @@ no receipt. `--compat` keeps ColdStack's verify gate's behavior there.
 The receipt goes to `.cold/verify-receipt.json` and `.cold/verify-receipt.md`
 and is printed. It has the claim, the commit, the command, each check's
 result and reason, the repro cases with base and head exit codes, and every
-test step with its command, status and time. When the branch has an open PR,
-the receipt is posted to it with `gh pr comment`; until that post is confirmed,
-the saved receipt and the run are `INCOMPLETE`. The last line is `COLDVERIFY PASS`, `COLDVERIFY FAIL` or
+test step with its command, status and time. A trusted host can publish a signed
+receipt assembled from separate Coldbox observations.
+The last line is `COLDVERIFY PASS`, `COLDVERIFY FAIL` or
 `COLDVERIFY INCOMPLETE` with the reasons. The JSON receipt is versioned
 (`schema_version`), and [verify-receipt.md](verify-receipt.md) documents
 every field.

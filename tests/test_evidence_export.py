@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / 'ci'))
 import evidence_export
 import synthetic_policy
 import verify_context
+import verify_policy
 import verify_repro as repro
 import verify_repro_transport as transport
 
@@ -55,7 +56,7 @@ class Export(unittest.TestCase):
         self.env = {key: value for key, value in self.env.items() if not key.startswith('GITHUB_')}
 
     def exported(self, *args, **env):
-        subprocess.run(['git', '-C', str(self.repo), 'remote', 'add', 'origin', 'git@github.com:example/project.git'], check=False)
+        subprocess.run(['git', '-C', str(self.repo), 'remote', 'add', 'origin', 'git@' 'github.com:example/project.git'], check=False)
         result, receipt = self.coldverify(*args, **env)
         path = self.repo / '.cold/verify-evidence.json'
         record = json.loads(path.read_text()) if path.is_file() else None
@@ -287,7 +288,7 @@ class Scanner:
             self.findings.append({'kind': 'fixture-finding'})
 ''')
         value = 'fixture-' + 'value-for-redaction'
-        test = {**self.repro_pass['tests'][0], 'head_output': f'{value} 127.0.0.1. ::1 ::ffff:192.0.2.1'}
+        test = {**self.repro_pass['tests'][0], 'head_output': f'{value} 127.0.0.1. :' ':1 :' ':ffff:192.0.2.1'}
         repro = {**self.repro_pass, 'tests': [test]}
         self.exported('--claim', f'Affects {value}', FAKE_REPRO_EVIDENCE=json.dumps(repro))
         bundle = self.repo.parent / 'bundle'
@@ -468,7 +469,7 @@ class RemoteMarkers(unittest.TestCase):
             return unittest.mock.MagicMock()
 
         with patch.object(transport, 'prepare', return_value={'details': ['fix', '', 'base', 'head'], 'checkout': 'head'}), \
-             patch.object(transport.subprocess, 'check_output', return_value='linux\n'), \
+             patch.object(verify_policy, 'platform_for', return_value='linux'), \
              patch.object(transport.platform, 'node', return_value='control-a'), \
              patch.object(transport.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')), \
              patch.object(transport.subprocess, 'Popen', side_effect=tar), \

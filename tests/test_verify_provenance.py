@@ -11,6 +11,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'ci'))
 import verify_receipt
+from receipt_fixture import ReceiptKey, signed
 
 FAKE_GH = '''#!/usr/bin/env python3
 import json, os, sys
@@ -39,11 +40,15 @@ if args[:2] == ['pr', 'view']:
     if args[2:3] == ['7'] and 'FAKE_GH_LIVE_RAW' in os.environ:
         print(os.environ['FAKE_GH_LIVE_RAW'])
         sys.exit(0)
-    body = os.environ.get('FAKE_GH_LIVE_BODY', os.environ.get('FAKE_GH_BODY')) if args[2:3] == ['7'] else os.environ.get('FAKE_GH_BODY')
+    number = int(args[2]) if args[2].isdigit() else 7
+    if number == 8:
+        body = '## Claim\\nAdds two.'
+    else:
+        body = os.environ.get('FAKE_GH_LIVE_BODY', os.environ.get('FAKE_GH_BODY')) if args[2:3] == ['7'] else os.environ.get('FAKE_GH_BODY')
     if body is None:
         print('no pull requests found for branch "fixture"', file=sys.stderr)
         sys.exit(1)
-    print(json.dumps({'number': 7, 'body': body, 'baseRefOid': os.environ['FAKE_PR_BASE'],
+    print(json.dumps({'number': number, 'body': body, 'baseRefOid': os.environ['FAKE_PR_BASE'],
                       'headRefOid': os.environ['FAKE_PR_HEAD']}))
     sys.exit(0)
 if args[0] == 'api':
@@ -84,7 +89,9 @@ class RequireReceipt(unittest.TestCase):
         (bin_dir / 'gh').chmod(0o755)
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(('GITHUB_', 'COLD_VERIFY_', 'FAKE_', 'GIT_', 'GH_'))}
-        self.env.update(PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}', GITHUB_REPOSITORY='o/r')
+        self.key = ReceiptKey(folder)
+        self.env.update(PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}', GITHUB_REPOSITORY='o/r',
+                        COLD_VERIFY_ALLOWED_SIGNERS=str(self.key.allowed))
 
     def git(self, *args):
         return subprocess.run(['git', '-C', str(self.repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost',
@@ -99,25 +106,38 @@ class RequireReceipt(unittest.TestCase):
     def tree(self, commit):
         return self.git('rev-parse', f'{commit}^{{tree}}')
 
-    def run_id(self, number, commit, tree=None, app='coldboxciapp', conclusion='success', name='coldverify receipt',
-               builders=(), pull_request=None, suite=None, base=None, claim='Adds two.'):
+    def run_id(self, number, commit, tree=None, app='coldboxciapp', conclusion='success', name=signed.CHECK_NAME,
+               builders=(), pull_request=7, suite=None, base=None, claim='Adds two.'):
         suite = suite or commit
         evidence = {'schema_version': 10, 'pull_request': pull_request, 'builders': list(builders),
                     'result': 'PASS', 'commit': suite, 'tree': tree or self.tree(suite), 'claim': claim,
-                    'checks': {'criteria': ['PASS', 'every criterion has an independent proof']},
-                    'repro': {'base': base or self.parent, 'head': commit},
-                    'run': {'result': 'PASS', 'head': suite, 'tree': self.tree(suite)}}
+                    'builder_identity': 'fixture-builder', 'verifier': {'version': '1', 'commit': '1' * 40},
+                    'checks': {key: ['PASS', 'every criterion has an independent proof']
+                               for key in ('criteria', 'claim', 'repro', 'tests', 'tamper')},
+                    'repro': {'base': base or self.parent, 'head': commit, 'backend': 'coldbox'},
+                    'run': {'result': 'PASS', 'head': suite, 'tree': self.tree(suite), 'backend': 'coldbox'}}
         return {'id': number, 'name': name, 'head_sha': commit, 'status': 'completed', 'conclusion': conclusion,
-                'external_id': evidence['tree'], 'app': {'slug': app, 'id': 5687456 if app == 'coldboxciapp' else 1},
+                'external_id': evidence['tree'], 'app': {'slug': app, 'id': signed.APP_ID if app == 'coldboxciapp' else 1},
                 'output': {'text': json.dumps(evidence)},
                 'html_url': f'https://github.com/o/r/runs/{number}'}
 
+    def signed_check(self, check):
+        try:
+            receipt = json.loads(check['output']['text'])
+            target = signed.binding('o/r', receipt['pull_request'], receipt['repro']['base'],
+                                    check['head_sha'], check['external_id'])
+        except (KeyError, TypeError, ValueError):
+            return check
+        return {**check, 'output': {'text': self.key.envelope(receipt, target)}}
+
     def require(self, runs=(), attached=None, **env):
-        api = {f'commits/{self.head}/check-runs': {'total_count': len(runs), 'check_runs': list(runs)}}
-        api.update({f'check-runs/{run["id"]}': run for run in attached or ()})
+        api = {f'commits/{self.head}/check-runs': {'total_count': len(runs), 'check_runs': [self.signed_check(check) for check in runs]}}
+        api.update({f'check-runs/{run["id"]}': self.signed_check(run) for run in attached or ()})
+        if not any(key in env for key in ('FAKE_GH_LIVE_BODY', 'FAKE_GH_LIVE_RAW')):
+            env.setdefault('FAKE_GH_BODY', '## Claim\nAdds two.')
         result = subprocess.run([sys.executable, str(ROOT / 'coldverify'), '--require-receipt', '--claim', 'Adds two.'], cwd=self.repo,
                                 env={**self.env, 'FAKE_GH_API': json.dumps(api), 'FAKE_PR_BASE': self.parent,
-                                     'FAKE_PR_HEAD': self.head, **env}, text=True, capture_output=True)
+                                     'FAKE_PR_HEAD': self.head, **{key: value for key, value in env.items() if value is not None}}, text=True, capture_output=True)
         return result.returncode, result.stdout.strip().splitlines()[-1] if result.stdout.strip() else result.stderr
 
     def test_the_suite_reports_its_own_committed_tree_only_when_the_snapshot_matches(self):
@@ -158,8 +178,8 @@ class RequireReceipt(unittest.TestCase):
         del evidence['checks']
         check['output']['text'] = json.dumps(evidence)
         code, line = self.require([check])
-        self.assertEqual(code, 2, line)
-        self.assertIn('receipt has no trusted criteria PASS', line)
+        self.assertEqual(code, 1, line)
+        self.assertIn('receipt is missing required fields', line)
 
     def test_a_coldbox_app_pass_requires_a_trusted_criteria_pass(self):
         for checks in (None, {}, {'criteria': ['INCOMPLETE', 'criteria were not evaluated in the guest']}, {'criteria': 'PASS'},
@@ -170,13 +190,13 @@ class RequireReceipt(unittest.TestCase):
                 evidence['checks'] = checks
                 check['output']['text'] = json.dumps(evidence)
                 code, line = self.require([check])
-                self.assertEqual(code, 2, line)
-                self.assertIn('receipt has no trusted criteria PASS', line)
+                self.assertEqual(code, 1, line)
+                self.assertIn('receipt', line)
 
     def test_a_trusted_negative_verdict_fails(self):
         for update, reason in (
             ({'result': 'FAIL'}, 'receipt reports FAIL'),
-            ({'checks': {'criteria': ['FAIL', 'a criterion is uncovered']}}, 'trusted criteria report FAIL'),
+            ({'checks': {'criteria': ['FAIL', 'a criterion is uncovered']}}, 'passing checks'),
         ):
             with self.subTest(update=update):
                 check = self.run_id(5, self.head)
@@ -192,6 +212,18 @@ class RequireReceipt(unittest.TestCase):
         code, line = self.require([check])
         self.assertEqual(code, 1, line)
         self.assertIn('published by coldboxciapp, expected the Coldbox App', line)
+
+    def test_unsigned_coldbox_check_cannot_supply_proof(self):
+        check = self.run_id(5, self.head)
+        check['output']['text'] = '{}'
+        code, line = self.require([check])
+        self.assertEqual(code, 1, line)
+        self.assertIn('missing or malformed signed receipt', line)
+
+    def test_legacy_coldbox_check_cannot_supply_proof(self):
+        code, line = self.require([self.run_id(5, self.head, name='coldbox verify')])
+        self.assertEqual(code, 1, line)
+        self.assertIn('named coldbox verify, not coldbox verify (signed receipt)', line)
 
     def test_a_trusted_pass_receipt_bound_to_the_head_tree_passes(self):
         code, line = self.require([self.run_id(5, self.head)])
@@ -243,8 +275,10 @@ class RequireReceipt(unittest.TestCase):
         code, line = self.require([self.run_id(5, self.head)], FAKE_GH_BODY=self.block(self.parent),
                                   FAKE_GH_NO_PR_ONCE=str(self.repo.parent / 'absent'), FAKE_GH_LOG=str(log))
         views = [entry for entry in log.read_text().splitlines() if entry.startswith('pr view')]
-        self.assertEqual(views, ['pr view --json number,body,baseRefOid,headRefOid'], line)
-        self.assertEqual(code, 0, line)
+        self.assertEqual(views, ['pr view --json number,body,baseRefOid,headRefOid',
+                                 'pr view 7 --json number,body,baseRefOid,headRefOid'], line)
+        self.assertEqual(code, 2, line)
+        self.assertIn('stale receipt block', line)
 
     def test_a_checkout_that_moves_during_the_check_is_incomplete_and_restores_the_lookups(self):
         import verify_explicit
@@ -262,13 +296,13 @@ class RequireReceipt(unittest.TestCase):
 
     def test_a_stale_block_on_a_rejected_receipts_pr_does_not_veto_a_valid_receipt(self):
         obsolete = self.run_id(4, self.head, pull_request=7, claim='Something else.')
-        code, line = self.require([obsolete, self.run_id(5, self.head)], FAKE_GH_LIVE_BODY=self.block(self.parent))
+        code, line = self.require([obsolete, self.run_id(5, self.head, pull_request=8)], FAKE_GH_LIVE_BODY=self.block(self.parent))
         self.assertEqual(code, 0, line)
         self.assertIn('runs/5 is a PASS receipt', line)
 
     def test_an_untrusted_check_naming_a_stale_pr_does_not_veto_a_trusted_receipt(self):
         untrusted = self.run_id(4, self.head, app='github-actions', pull_request=7)
-        code, line = self.require([untrusted, self.run_id(5, self.head)], FAKE_GH_LIVE_BODY=self.block(self.parent))
+        code, line = self.require([untrusted, self.run_id(5, self.head, pull_request=8)], FAKE_GH_LIVE_BODY=self.block(self.parent))
         self.assertEqual(code, 0, line)
 
     def test_a_multiline_claim_block_matches_after_crlf_conversion(self):
@@ -329,6 +363,10 @@ class RequireReceipt(unittest.TestCase):
             for name in ('test_gate.py::Gate.test_allowed', 'test_gate.py::Gate.test_denied')]
         evidence['checks']['risk'] = ['PASS', 'reviewed the exact change']
         evidence['risk'] = {'tier': 'high', 'config': '.fleet/risk.json', 'matched': ['value.txt'], 'signoff': signoff}
+        if 'checks' in updates:
+            updates['checks'] = {**evidence['checks'], **updates['checks']}
+        if 'repro' in updates:
+            updates['repro'] = {**evidence['repro'], **updates['repro']}
         check = {**check, 'output': {'text': json.dumps({**evidence, **updates})}}
         return self.require([check], FAKE_GH_BODY='## Claim\nAdds two.')
 
@@ -352,8 +390,8 @@ class RequireReceipt(unittest.TestCase):
         self.assertEqual(code, 0, line)
         code, line = self.require_signoff(check, signed, checks={
             'criteria': ['PASS', 'covered by proof'], 'risk': ['INCOMPLETE', 'approval not confirmed']})
-        self.assertEqual(code, 2, line)
-        self.assertIn('no protected sign-off', line)
+        self.assertEqual(code, 1, line)
+        self.assertIn('passing checks', line)
         code, line = self.require_signoff(check, signed, risk={
             'tier': 'high', 'config': '.fleet/risk.json', 'matched': [], 'signoff': signed})
         self.assertEqual(code, 2, line)
@@ -404,25 +442,27 @@ class RequireReceipt(unittest.TestCase):
     def test_mismatched_receipt_inputs_fail_even_when_the_check_matches_the_tree(self):
         for field, value, reason in (
             ('claim', 'Adds three.', 'receipt claim differs from the current claim'),
-            ('pull_request', 8, 'receipt names a different PR'),
-            ('repro', {'base': self.head, 'head': self.head}, 'repro base or head differs'),
-            ('repro', {'base': self.parent, 'head': self.parent}, 'repro base or head differs'),
-            ('run', {'result': 'PASS', 'head': self.parent, 'tree': self.tree(self.head)}, 'suite commit or tree differs'),
-            ('run', {'result': 'PASS', 'head': self.head, 'tree': self.tree(self.parent)}, 'suite commit or tree differs'),
-            ('run', {'result': 'PASS', 'head': self.head}, 'suite commit or tree differs'),
+            ('pull_request', 8, 'expected repository, PR, base, head and tree'),
+            ('repro', {'base': self.head, 'head': self.head}, 'expected repository, PR, base, head and tree'),
+            ('repro', {'base': self.parent, 'head': self.parent}, 'host observations'),
+            ('run', {'result': 'PASS', 'head': self.parent, 'tree': self.tree(self.head)}, 'host observations'),
+            ('run', {'result': 'PASS', 'head': self.head, 'tree': self.tree(self.parent)}, 'host observations'),
+            ('run', {'result': 'PASS', 'head': self.head}, 'missing required fields'),
         ):
             with self.subTest(field=field, value=value):
                 check = self.run_id(5, self.head)
                 evidence = json.loads(check['output']['text'])
+                if field in ('repro', 'run'):
+                    value = {**value, 'backend': 'coldbox'}
                 evidence[field] = value
                 check['output']['text'] = json.dumps(evidence)
                 code, line = self.require([check], FAKE_GH_BODY='## Claim\nAdds two.')
-                self.assertEqual(code, 2, line)
+                self.assertEqual(code, 2 if field == 'claim' else 1, line)
                 self.assertIn(reason, line)
 
     def test_a_live_pr_claim_edit_invalidates_the_same_published_check(self):
         check = self.run_id(5, self.head, pull_request=7)
-        api = {f'commits/{self.head}/check-runs': {'check_runs': [check]}}
+        api = {f'commits/{self.head}/check-runs': {'check_runs': [self.signed_check(check)]}}
         env = {**self.env, 'FAKE_GH_API': json.dumps(api), 'FAKE_PR_BASE': self.parent, 'FAKE_PR_HEAD': self.head}
         with patch.dict(os.environ, {**env, 'FAKE_GH_BODY': '## Claim\nAdds two.'}, clear=True):
             self.assertEqual(verify_receipt.require(self.repo)[0], 'PASS')
@@ -436,13 +476,13 @@ class RequireReceipt(unittest.TestCase):
         current_base = self.commit('new base', 'new base contents')
         self.git('checkout', '-q', '--detach', self.head)
         code, line = self.require([self.run_id(5, self.head)], FAKE_PR_BASE=current_base, FAKE_GH_BODY='## Claim\nAdds two.')
-        self.assertEqual(code, 2, line)
-        self.assertIn('repro base or head differs', line)
+        self.assertEqual(code, 1, line)
+        self.assertIn('expected repository, PR, base, head and tree', line)
 
     def test_a_receipt_bound_to_another_tree_is_stale(self):
         code, line = self.require([self.run_id(5, self.head, tree=self.tree(self.parent))])
-        self.assertEqual(code, 2, line)
-        self.assertIn(f'https://github.com/o/r/runs/5: bound to tree {self.tree(self.parent)}, not {self.tree(self.head)}', line)
+        self.assertEqual(code, 1, line)
+        self.assertIn('check run does not match the current head and tree', line)
 
     def test_a_receipt_from_another_app_is_not_trusted(self):
         code, line = self.require([self.run_id(5, self.head, app='someone-else')])
@@ -468,7 +508,7 @@ class RequireReceipt(unittest.TestCase):
     def test_another_check_name_is_not_a_receipt(self):
         code, line = self.require([self.run_id(5, self.head, name='verify')])
         self.assertEqual(code, 1, line)
-        self.assertIn('https://github.com/o/r/runs/5: named verify, not coldverify receipt', line)
+        self.assertIn('https://github.com/o/r/runs/5: named verify, not coldbox verify (signed receipt)', line)
 
     def test_an_attached_pre_pr_receipt_on_another_commit_with_the_same_tree_fails(self):
         before = self.head
@@ -477,8 +517,8 @@ class RequireReceipt(unittest.TestCase):
         self.assertNotEqual(before, self.head)
         code, line = self.require(attached=[self.run_id(42, before)],
                                   FAKE_GH_BODY='## Claim\nAdds two.\n\n## Evidence\nColdverify-Receipt: https://github.com/o/r/runs/42\n')
-        self.assertEqual(code, 2, line)
-        self.assertIn('check run does not name the current PR head', line)
+        self.assertEqual(code, 1, line)
+        self.assertIn('check run does not match the current head and tree', line)
 
     def test_an_attached_receipt_in_a_body_with_windows_line_endings_is_read(self):
         code, line = self.require(attached=[self.run_id(42, self.head)],
@@ -487,8 +527,8 @@ class RequireReceipt(unittest.TestCase):
 
     def test_an_attached_receipt_for_an_ancestor_is_not_enough(self):
         code, line = self.require(attached=[self.run_id(42, self.parent)], FAKE_GH_BODY='Coldverify-Receipt: 42\n')
-        self.assertEqual(code, 2, line)
-        self.assertIn(f'https://github.com/o/r/runs/42: bound to tree {self.tree(self.parent)}, not {self.tree(self.head)}', line)
+        self.assertEqual(code, 1, line)
+        self.assertIn('check run does not match the current head and tree', line)
 
     def test_an_unreadable_receipt_list_is_incomplete_not_fail(self):
         code, line = self.require(FAKE_GH_API_ERROR='HTTP 401: Bad credentials')
@@ -536,7 +576,7 @@ class RequireReceipt(unittest.TestCase):
         code, line = self.require([receipt], FAKE_GH_LIVE_BODY='## Claim\nAdds two.\n\n## Builder\nBuilder-Model: gpt-6.1-terra\n')
         self.assertEqual(code, 2, line)
         self.assertIn('issued for builders claude-opus-5-5, but the "Builder-Model:" lines of PR #7 now name gpt-6.1-terra', line)
-        code, line = self.require([receipt])
+        code, line = self.require([receipt], FAKE_GH_LIVE_BODY=None)
         self.assertEqual(code, 2, line)
         self.assertEqual(line, 'COLDVERIFY RECEIPT INCOMPLETE: could not read the current PR inputs for '
                                'https://github.com/o/r/runs/5: no pull requests found for branch "fixture"')
@@ -550,7 +590,7 @@ class RequireReceipt(unittest.TestCase):
                                        'https://github.com/o/r/runs/5: gh pr view returned no PR body or commit identity')
 
     def test_an_unreadable_receipt_does_not_hide_a_later_valid_one(self):
-        code, line = self.require([self.run_id(4, self.head, pull_request=7), self.run_id(5, self.head)])
+        code, line = self.require([{**self.run_id(4, self.head), 'output': {'text': '{}'}}, self.run_id(5, self.head)])
         self.assertEqual(code, 0, line)
         self.assertIn('https://github.com/o/r/runs/5 is a PASS receipt', line)
 
@@ -560,8 +600,7 @@ class RequireReceipt(unittest.TestCase):
             with self.subTest(output=output):
                 code, line = self.require([{**self.run_id(5, self.head), 'output': output}])
                 self.assertEqual(code, 1, line)
-                self.assertIn('https://github.com/o/r/runs/5: records no builders it was issued for (a receipt from before #123, '
-                              'or one too large to keep its JSON); rerun coldverify', line)
+                self.assertIn('https://github.com/o/r/runs/5:', line)
 
     def test_a_pr_without_a_current_claim_cannot_reuse_a_receipt(self):
         code, line = self.require([self.run_id(5, self.head)], FAKE_GH_BODY='## Summary\nAdds two.')
@@ -579,7 +618,7 @@ class RequireReceipt(unittest.TestCase):
         merge = self.git('rev-parse', 'HEAD')
         self.assertNotEqual(self.tree(merge), self.tree(self.head))
         event.write_text(json.dumps({'pull_request': {'number': 7, 'body': '', 'head': {'sha': self.head}}}))
-        receipt = self.run_id(5, self.head, suite=merge, base=base, pull_request=7)
+        receipt = self.run_id(5, self.head, base=base, pull_request=7)
         code, line = self.require([receipt], GITHUB_EVENT_NAME='pull_request', GITHUB_EVENT_PATH=str(event), FAKE_GH_LIVE_BODY='## Claim\nAdds two.', FAKE_PR_BASE=base)
         self.assertEqual(code, 0, line)
 

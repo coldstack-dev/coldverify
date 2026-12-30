@@ -1,3 +1,5 @@
+from contextlib import chdir, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -5,8 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from test_coldverify_cli import git, project
+from test_coldverify_cli import coldverify, git, project
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = Path('.github/workflows/coldverify.yml')
@@ -104,24 +107,41 @@ class Init(unittest.TestCase):
             workflow = (repo / WORKFLOW).read_text()
         self.assertIn('pull_request', workflow)
         self.assertIn('--ci --no-cache', workflow)
-        verify, comment = workflow.split('\n  comment:\n')
-        for job in (verify, comment):
-            conditions = [line for line in job.splitlines() if line.startswith('    if: ')]
-            self.assertTrue(any('github.event.pull_request.head.repo.full_name == github.repository' in condition
-                                for condition in conditions))
-        strict = verify.split('      - name: Verify the claim on the PR revision\n')[1].split('      - name:')[0]
+        self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', workflow)
+        strict = workflow.split('      - name: Verify the claim on the PR revision\n')[1].split('      - name:')[0]
         self.assertNotIn('--compat', strict)
-        self.assertNotIn('pull-requests: write', verify)
-        self.assertIn('pull-requests: write', comment)
-        self.assertNotIn('actions/checkout', comment)
+        self.assertNotIn('pull-requests: write', workflow)
+        self.assertNotIn('checks: write', workflow)
         self.assertIn('github.event.pull_request.head.sha', workflow)
         self.assertIn('github.event.repository.private', workflow)
         self.assertIn('path: ${{ steps.screen.outputs.bundle }}', workflow)
         self.assertIn('steps.upload.outputs.artifact-url', workflow)
-        self.assertIn('gh pr comment', workflow)
+        self.assertNotIn('gh pr comment', workflow)
         for module in ('evidence_bundle', 'proof_card'):
             source = (ROOT / 'ci' / f'{module}.py').read_text()
             self.assertIn('\n'.join('          ' + line if line else '' for line in source.splitlines()), workflow)
+
+    def test_init_names_the_runner_in_the_workflow_it_wrote_and_keeps_json_output_clean(self):
+        env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+
+        def init(*args, output=None):
+            with tempfile.TemporaryDirectory() as folder:
+                git(folder, 'init', '--quiet')
+                printed = io.StringIO()
+                with (chdir(folder), patch.dict(os.environ, env, clear=True), patch.object(sys, 'path', sys.path[:]),
+                      redirect_stdout(printed)):
+                    self.assertEqual(coldverify.dispatch(['init', *args], output), 0)
+                return printed.getvalue(), (Path(folder) / WORKFLOW).read_text()
+
+        guidance, workflow = init()
+        runners = [line.split(':', 1)[1].strip() for line in workflow.splitlines() if line.lstrip().startswith('runs-on:')]
+        self.assertEqual(len(runners), 1)
+        self.assertIn(f'Wrote {WORKFLOW}\n', guidance)
+        self.assertIn(f'needs a self-hosted runner: runs-on {runners[0]}.', guidance)
+
+        output = {}
+        self.assertEqual(init('--json', output=output), ('', workflow))
+        self.assertEqual(output, {'data': {'workflow': str(WORKFLOW)}})
 
     def test_writes_one_workflow_and_refuses_to_overwrite(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -133,7 +153,9 @@ class Init(unittest.TestCase):
             original = (repo / WORKFLOW).read_bytes()
             self.assertTrue(original)
             runners = [line.strip() for line in original.splitlines() if line.lstrip().startswith(b'runs-on:')]
-            self.assertEqual(runners, [b'runs-on: [self-hosted, coldbox]'] * 2)
+            self.assertEqual(runners, [b'runs-on: [self-hosted, coldbox]'])
+            self.assertIn('runs-on [self-hosted, coldbox]', result.stdout)
+            self.assertIn(f'`{runners[0].decode()}`', (ROOT / 'README.md').read_text())
             self.assertNotIn(b'actions/setup-python@', original)
             self.assertIn(b'@0c088cbd91e4b59ff8768aa3ea3b9945453eef79', original)
             (repo / WORKFLOW).write_bytes(b'existing workflow\n')

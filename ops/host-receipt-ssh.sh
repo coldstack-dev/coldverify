@@ -7,8 +7,8 @@ sha='^[0-9a-f]{40}$'
 if [[ ${SSH_ORIGINAL_COMMAND:-} == *$'\n'* ]] || [ ${#words[@]} -ne 6 ] || [ "${words[0]}" != host-receipt ] \
     || ! [[ ${words[1]} =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$ ]] \
     || ! [[ ${words[2]} =~ ^[1-9][0-9]*$ ]] || ! [[ ${words[3]} =~ $sha ]] || ! [[ ${words[4]} =~ $sha ]] \
-    || ! [[ ${words[5]} =~ ^(manifest|receipt)$ ]]; then
-  echo "usage: host-receipt OWNER/REPO PR BASE HEAD manifest|receipt" >&2
+    || ! [[ ${words[5]} =~ ^(manifest|receipt|signed-receipt)$ ]]; then
+  echo "usage: host-receipt OWNER/REPO PR BASE HEAD manifest|receipt|signed-receipt" >&2
   exit 64
 fi
 repo=${words[1]} pr=${words[2]} base=${words[3]} head=${words[4]}
@@ -26,5 +26,10 @@ flock 9
 cd "$checkout" || exit 3
 if [ "${words[5]}" = manifest ]; then
   exec coldverify --host-receipt "$pr" "$base" "$head" --manifest < /dev/null
+fi
+if [ "${words[5]}" = signed-receipt ]; then
+  exec coldverify --host-receipt "$pr" "$base" "$head" \
+    --sign-key "${COLDVERIFY_RECEIPT_SIGN_KEY:?missing host receipt key}" \
+    --signer "${COLDVERIFY_RECEIPT_SIGNER:?missing host receipt signer}"
 fi
 exec coldverify --host-receipt "$pr" "$base" "$head"

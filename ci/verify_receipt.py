@@ -2,6 +2,8 @@ import ast
 import base64
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
+from datetime import datetime
+from functools import partial
 import hashlib
 import json
 import os
@@ -21,6 +23,7 @@ import zlib
 from evidence_bundle import CURRENT, RECEIPT_JSON, RECEIPT_MD, REPRO_PATH, RUN_DIRECTORY, RUNS, BundleError, published_directory, read_file
 from verify_context import SECRET_NAME, coldbox_guest, lock, redact
 import evidence_export
+import signed_receipt as signed
 import verify_backend
 import verify_cache
 import verify_criteria
@@ -30,21 +33,20 @@ import verify_repro
 import verify_trace
 
 RECEIPT_PARTIAL = RECEIPT_JSON.with_suffix('.json.partial')
-PENDING_POST = Path('.cold/verify-pending.json')
 SCHEMA_VERSION = 10
 CLAIM = re.compile(r'^##[ \t]+Claim[ \t]*\r?\n(.*?)(?=^##[ \t]|\Z)', re.MULTILINE | re.DOTALL | re.IGNORECASE)
 CODES = {'PASS': 0, 'INCOMPLETE': 2}
 BUILDER = re.compile(r'^[ \t]*Builder-Model:[ \t]*(\S+)[ \t]*\r?$', re.MULTILINE | re.IGNORECASE)
 CLAIM_TYPE = re.compile(r'^[ \t]*Claim-Type\b(.*)$', re.MULTILINE | re.IGNORECASE)
 CLAIM_TYPE_VALUE = re.compile(r'[ \t]*:[ \t]*(\S+)[ \t]*\r?')
-CLAIM_TYPES = ('bugfix', 'feature', 'refactor', 'docs')
+CLAIM_TYPES = ('bugfix', 'feature', 'refactor', 'docs', 'config')
 NO_PULL_REQUEST = ('no pull requests found', 'no git remotes found')
 RECIPES = ':(glob).fleet/verify.*'
 RISK_CONFIG = '.fleet/risk.json'
 SKIP = re.compile(r'[.@](?:skip|skipif|skipIf|skipUnless|skipTest|xfail|expectedFailure)\b|\bSkipTest\b|\bx(?:it|describe|test)\s*\(')
 ASSERTING = ('assert', 'fail', 'raises')
-RECEIPT_CHECK = 'coldverify receipt'
-COLDBOX_APP_ID = 5687456
+RECEIPT_CHECK = signed.CHECK_NAME
+LEGACY_RECEIPT_CHECK = 'coldverify receipt'
 ATTACHED = re.compile(r'^Coldverify-Receipt:[ \t]*(?:https://\S+/runs/)?(\d+)[ \t\r]*$', re.MULTILINE)
 CHECK_TEXT_LIMIT = 65535
 REASON_LIMIT = 1000
@@ -117,6 +119,12 @@ def claim_from(body):
     return match[1].strip() if match else ''
 
 
+def has_typed_claim(body):
+    sections = CLAIM.findall(body)
+    return len(sections) == 1 and any(line.strip() and not (CLAIM_TYPE.fullmatch(line) or BUILDER.fullmatch(line))
+                                      for line in sections[0].splitlines())
+
+
 def has_no_remote(root):
     try:
         remotes = subprocess.run(['git', '-C', str(root), 'remote'], capture_output=True, text=True,
@@ -147,7 +155,7 @@ def pull_request(root):
 
 
 def clear(root):
-    for path in (REPRO_PATH, verify_trace.RESULT_PATH, verify_flows.EVIDENCE, RECEIPT_PARTIAL, PENDING_POST):
+    for path in (REPRO_PATH, verify_trace.RESULT_PATH, verify_flows.EVIDENCE, RECEIPT_PARTIAL):
         (Path(root) / path).unlink(missing_ok=True)
     shutil.rmtree(Path(root) / verify_flows.ARTIFACTS, ignore_errors=True)
 
@@ -156,7 +164,11 @@ def read(path):
     return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else None
 
 
-def proved(test):
+def proved(test, claim_type=None):
+    if claim_type in verify_repro.TYPED_PROOFS:
+        return verify_repro.typed_proof(claim_type, test)
+    if claim_type == 'bugfix':
+        return (test.get('kind', 'proof'), test.get('base_exit'), test.get('head_exit')) == ('proof', 1, 0)
     if 'kind' in test:
         return test['kind'] in ('proof', 'missing-on-base')
     return test['base_exit'] == 1 and test['head_exit'] == 0
@@ -165,7 +177,20 @@ def proved(test):
 def repro_check(code, evidence):
     evidence = evidence or {}
     if code == 0:
-        proofs = sum(map(proved, evidence.get('tests', [])))
+        claim_type = evidence.get('claim_type')
+        tests = evidence.get('tests', [])
+        if claim_type in verify_repro.TYPED_PROOFS:
+            count = sum(verify_repro.typed_proof(claim_type, test) for test in tests)
+            if (evidence.get('result') != 'PASS' or evidence.get('opt_out_reason') or not count
+                    or any(verify_repro.incompatible_test(claim_type, test) for test in tests)):
+                return 'INCOMPLETE', f'replay does not establish the required {claim_type} proof'
+        if claim_type == 'refactor':
+            return 'PASS', f'{count} invariant tests passed on both revisions and ran changed Python lines on head'
+        if claim_type == 'config':
+            return 'PASS', f'{count} tests failed with base config and passed with head config in the same checkout'
+        proofs = sum(proved(test, claim_type) for test in tests)
+        if claim_type == 'bugfix' and not proofs:
+            return 'INCOMPLETE', 'no assertion failure on base was reproduced and passed on head'
         return 'PASS', f"{proofs} repro tests failed on base and passed on head"
     if code == 2:
         if evidence.get('opt_out_reason'):
@@ -178,7 +203,7 @@ def repro_check(code, evidence):
     return 'FAIL', 'repro tests did not fail on base and pass on head'
 
 
-def recipe_change(root, base, head):
+def recipe_change(root, base, head, *, typed=False):
     try:
         fork = verify_repro.git(root, 'merge-base', base, head).decode().strip()
         changed = verify_repro.git(root, 'diff', '--name-only', '--no-renames', '-z', fork, head, '--', RECIPES)
@@ -195,7 +220,7 @@ def recipe_change(root, base, head):
         return 'recipe is a symlink; needs review: ' + ', '.join(links)
     changed = [path for path in changed.decode().split('\0') if path]
     recipes = [path for _, path in entries if path.startswith('.fleet/verify.')]
-    return 'recipe changed; needs review: ' + ', '.join(changed) if changed and recipes else None
+    return 'recipe changed; needs review: ' + ', '.join(changed) if changed and (recipes or typed) else None
 
 
 def assertions(function):
@@ -255,7 +280,7 @@ def expected_literals(cases, common):
                 operands = call.args
             else:
                 continue
-            for subject, expected in (operands, operands[::-1]):
+            for subject, expected in (operands, operands[: :-1]):
                 if not isinstance(subject, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)):
                     continue
                 target = ast.unparse(subject)
@@ -265,7 +290,7 @@ def expected_literals(cases, common):
                     if len(set(keys)) != len(expected.keys):
                         continue
                     literals = [(f'{target}[{key!r}]', value) for key, value in zip(keys, expected.values)]
-                group = name if name in common else name.rpartition('.')[0] + '::'
+                group = name if name in common else name.rpartition('.')[0] + ':' ':'
                 for target, value in literals:
                     if isinstance(value, ast.Constant) and type(value.value) in (str, int):
                         values[group, target].append((name, value))
@@ -338,7 +363,7 @@ def is_test(path):
     return bool(verify_repro.TEST_PATH.search(path)) or Path(path).name == 'conftest.py'
 
 
-def weakened_tests(root, base, head):
+def weakened_tests(root, base, head, *, typed=False):
     try:
         fork = verify_repro.git(root, 'merge-base', base, head).decode().strip()
         listing = verify_repro.git(root, 'diff', '--name-status', '--find-renames', '-z', fork, head).decode().split('\0')
@@ -352,6 +377,9 @@ def weakened_tests(root, base, head):
                 continue
             if status == 'D' or not is_test(new):
                 reasons.append(f'test file deleted: {old}')
+                continue
+            if typed and status != 'A' and (not new.endswith('.py') or Path(new).name in ('conftest.py', '__init__.py')):
+                reasons.append(f'cannot establish that the test or test setup was preserved: {new}')
                 continue
             before = '' if status == 'A' else verify_repro.git(root, 'show', f'{fork}:{old}').decode(errors='replace')
             reasons += weakened_file(new, before, verify_repro.git(root, 'show', f'{head}:{new}').decode(errors='replace'))
@@ -367,7 +395,7 @@ def claim_change(root, claim, pull):
         body = pr_body(root, pull[0])
     except GitHubError as error:
         return f'could not re-read the claim of PR #{pull[0]}: {error}'
-    if claim_from(body) != claim:
+    if claim_from(body) != claim or len(CLAIM.findall(body)) != len(CLAIM.findall(pull[1] or '')):
         return f'the claim differs from the "## Claim" section of PR #{pull[0]}; rerun coldverify on the current claim'
     if builders_from(body) != builders_from(pull[1]):
         return f'the Builder-Model lines of PR #{pull[0]} changed during the run; rerun coldverify on the current description'
@@ -379,7 +407,9 @@ def claim_change(root, claim, pull):
 def tamper_check(root, repro, claim, pull):
     base, head = (repro or {}).get('base'), (repro or {}).get('head')
     if base and head:
-        reasons = [recipe_change(root, base, head), flow_change(root, base, head), *weakened_tests(root, base, head)]
+        typed = repro.get('claim_type') in verify_repro.TYPED_PROOFS
+        reasons = [recipe_change(root, base, head, typed=typed), flow_change(root, base, head),
+                   *weakened_tests(root, base, head, typed=typed)]
     else:
         reasons = ['could not compare the change with base: the repro gate recorded no base and head']
     reasons = [reason for reason in [*reasons, claim_change(root, claim, pull)] if reason]
@@ -508,14 +538,21 @@ def reuse(root, wanted, pull, claim):
     if error or risk['tier'] != 'normal' or not all(wanted.values()):
         return None
     try:
-        runs = published_runs(root, head_commit(root, revision(root, 'HEAD')), pull[1] if pull else '')
+        current = live_pull(root, pull[0]) if pull else None
+        if current is None or revision(root, 'HEAD') != current['headRefOid']:
+            return None
+        runs = published_runs(root, current['headRefOid'], current['body'])
     except (GitHubError, KeyError, TypeError):
         return None
     digest = claim_digest(claim)
     for run in runs:
         try:
-            prior = None if distrust(run) or run.get('external_id') != wanted['tree'] else json.loads(run['output']['text'])
-        except (KeyError, TypeError, ValueError):
+            if distrust(run) or run.get('external_id') != wanted['tree']:
+                continue
+            prior = read_signed(root, run, current, wanted['tree'])
+            if receipt_mismatch(prior, current):
+                continue
+        except (GitHubError, KeyError, TypeError, ValueError):
             continue
         tests = prior.get('run') if isinstance(prior, dict) else None
         if (isinstance(tests, dict) and prior.get('schema_version') == SCHEMA_VERSION and prior.get('fingerprint') == wanted
@@ -688,6 +725,8 @@ def repro_block(receipt):
             'base': repro.get('base'), 'head': repro.get('head'),
             'tests': [{key: test[key] for key in ('name', 'base_exit', 'head_exit', 'kind') if key in test}
                       for test in repro.get('tests') or []]}
+    if repro.get('claim_type'):
+        data['claim_type'] = repro['claim_type']
     block = json.dumps(data, separators=(',', ':')).replace('>', '\\u003e')
     return f'{REPRO_BLOCK}{block} -->\n' if len(block) <= REPRO_BLOCK_LIMIT else ''
 
@@ -800,29 +839,8 @@ def write(root, receipt, claim_source):
         raise
 
 
-def pending(root, receipt, reason):
-    partial = root / RECEIPT_PARTIAL
-    partial.write_text(json.dumps(settle(receipt, 'receipt', ('INCOMPLETE', reason)), indent=2) + '\n', encoding='utf-8')
-    partial.replace(root / PENDING_POST)
-    if not (root / CURRENT / RECEIPT_JSON).is_file():
-        partial.symlink_to(PENDING_POST.name)
-        partial.replace(root / RECEIPT_JSON)
-
-
-def post(root, number, receipt):
-    try:
-        with tempfile.NamedTemporaryFile(dir=root / '.cold', mode='w', encoding='utf-8') as body:
-            body.write(markdown(receipt))
-            body.flush()
-            posted = subprocess.run(['gh', 'pr', 'comment', str(number), '--body-file', body.name], cwd=root,
-                                    text=True, capture_output=True, env=verify_repro.clean_environment(), check=False)
-    except FileNotFoundError:
-        return False
-    return posted.returncode == 0
-
-
 def github(root, path, *options, payload=None, lines=False):
-    repository = os.environ.get('GITHUB_REPOSITORY') or '{owner}/{repo}'
+    repository = os.environ.get('GITHUB_REPOSITORY') or os.environ.get('GH_REPO') or '{owner}/{repo}'
     try:
         found = subprocess.run(['gh', 'api', *options, f'repos/{repository}/{path}'], cwd=root, input=payload, text=True,
                                capture_output=True, env=verify_repro.clean_environment(), check=False)
@@ -836,56 +854,43 @@ def github(root, path, *options, payload=None, lines=False):
         raise GitHubError('gh api returned no JSON') from None
 
 
-def head_commit(root, checkout):
-    event = os.environ.get('GITHUB_EVENT_PATH')
-    if event and verify_repro.pr_event_applies(root):
-        return json.loads(Path(event).read_text(encoding='utf-8'))['pull_request']['head']['sha']
-    return checkout
+def receipt_repository(root):
+    repository = os.environ.get('GITHUB_REPOSITORY') or os.environ.get('GH_REPO')
+    if not repository:
+        try:
+            remote = verify_repro.git(root, 'remote', 'get-url', 'origin').decode().strip()
+        except (subprocess.CalledProcessError, UnicodeError):
+            remote = ''
+        match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)', remote)
+        repository = match[1].removesuffix('.git') if match else None
+    if not signed.matches(signed.REPOSITORY, repository):
+        raise signed.ReceiptError('could not identify the GitHub repository for the receipt')
+    return repository.lower()
+
+
+def read_signed(root, check, pull, tree):
+    if not (allowed := os.environ.get('COLD_VERIFY_ALLOWED_SIGNERS')):
+        raise signed.ReceiptError('configure COLD_VERIFY_ALLOWED_SIGNERS with the trusted host allowlist')
+    target = signed.binding(receipt_repository(root), pull['number'], pull['baseRefOid'], pull['headRefOid'], tree)
+    if check.get('head_sha') != target['head'] or check.get('external_id') != target['tree']:
+        raise signed.ReceiptError('check run does not match the current head and tree')
+    return signed.verify(check['output']['text'], target, allowed, root)
 
 
 def check_run(receipt, head, status):
     text = json.dumps(receipt, indent=2)
     if len(text) > CHECK_TEXT_LIMIT:
         text = f'The receipt JSON is {len(text)} characters, over the check run limit; the job summary keeps it.'
-    return {'name': RECEIPT_CHECK, 'head_sha': head, 'status': status,
+    return {'name': LEGACY_RECEIPT_CHECK, 'head_sha': head, 'status': status,
             'external_id': receipt['tree'], 'output': {'title': f"{receipt['result']} for tree {receipt['tree']}",
                                                        'summary': markdown(receipt)[:CHECK_TEXT_LIMIT], 'text': text}}
 
 
-def publish(root, receipt):
-    if os.environ.get('GITHUB_ACTIONS') != 'true':
-        return None, 'only a GitHub Actions job can publish a workflow receipt'
-    if not receipt['tree'] or not receipt['commit']:
-        return None, 'the checkout has no commit or tree to bind the receipt to'
-    conclusion = 'success' if receipt['result'] == 'PASS' else 'failure'
-    run = check_run(receipt, head_commit(root, receipt['commit']), 'in_progress')
-    try:
-        created = github(root, 'check-runs', '--method', 'POST', '--input', '-', payload=json.dumps(run))
-        number, url = created['id'], created['html_url']
-    except (GitHubError, KeyError, TypeError) as error:
-        return None, str(error) if isinstance(error, GitHubError) else 'GitHub returned no check run id and URL'
-    try:
-        complete(root, number, conclusion)
-    except GitHubError as error:
-        if conclusion == 'success':
-            try:
-                complete(root, number, 'failure')
-            except GitHubError:
-                pass
-        return None, f'could not complete check run {url}: {error}'
-    return url, None
-
-
-def complete(root, number, conclusion):
-    github(root, f'check-runs/{number}', '--method', 'PATCH', '--input', '-',
-           payload=json.dumps({'status': 'completed', 'conclusion': conclusion}))
-
-
 def distrust(run):
-    app = run.get('app')
+    app = run.get('app') if isinstance(run, dict) else None
     if not isinstance(app, dict):
         return 'check run records no publisher'
-    if app.get('id') != COLDBOX_APP_ID:
+    if app.get('id') != signed.APP_ID:
         return f"published by {app.get('slug')}, expected the Coldbox App"
     if run.get('name') != RECEIPT_CHECK:
         return f"named {run.get('name')}, not {RECEIPT_CHECK}"
@@ -926,44 +931,24 @@ def live_pull(root, number=None):
     return pull
 
 
-def receipt_mismatch(root, receipt, check, checkout, tree, pull, claim):
-    if check.get('external_id') != tree:
-        return f"bound to tree {check.get('external_id')}, not {tree}"
-    if pull:
-        head, base = pull['headRefOid'], pull['baseRefOid']
-        claim = claim_from(pull['body'])
-        builders, recorded = builder_set(builders_from(pull['body'])), receipt['builders']
-        if builders != recorded:
-            return (f'issued for builders {", ".join(recorded) or "none"}, but the "Builder-Model:" lines of PR '
-                    f'#{pull["number"]} now name {", ".join(builders) or "none"}; rerun coldverify on the current description')
-        try:
-            current_type = claim_type_from(pull['body']) or 'bugfix'
-        except HostInputs as error:
-            return f'{error}; rerun coldverify on the current description'
-        recorded_type = (receipt.get('repro') if isinstance(receipt.get('repro'), dict) else {}).get('claim_type') or 'bugfix'
-        if current_type != recorded_type:
-            return (f'issued for a {recorded_type} claim, but PR #{pull["number"]} now claims {current_type}; '
-                    'rerun coldverify on the current description')
-        if checkout != head and (not verify_repro.pr_event_applies(root)
-                                 or verify_repro.commit_parents(root, checkout) != [base, head]):
-            return 'checkout is neither the current PR head nor its merge with the current base'
-    else:
-        head, base = checkout, verify_repro.default_base(root)
-        claim = (claim or '').strip()
+def receipt_mismatch(receipt, pull):
+    claim = claim_from(pull['body'])
+    builders, recorded = builder_set(builders_from(pull['body'])), receipt['builders']
+    if builders != recorded:
+        return (f'issued for builders {", ".join(recorded) or "none"}, but the "Builder-Model:" lines of PR '
+                f'#{pull["number"]} now name {", ".join(builders) or "none"}; rerun coldverify on the current description')
+    try:
+        current_type = claim_type_from(pull['body']) or 'bugfix'
+    except HostInputs as error:
+        return f'{error}; rerun coldverify on the current description'
+    recorded_type = (receipt.get('repro') or {}).get('claim_type') or 'bugfix'
+    if current_type != recorded_type:
+        return (f'issued for a {recorded_type} claim, but PR #{pull["number"]} now claims {current_type}; '
+                'rerun coldverify on the current description')
     if not claim:
-        raise GitHubError('no current claim: add a "## Claim" section to the PR description or pass --claim before opening a PR')
-    if check.get('head_sha') != head:
-        return 'check run does not name the current PR head'
-    issued = receipt.get('pull_request')
-    if issued is not None and (type(issued) is not int or pull is None or issued != pull['number']):
-        return 'receipt names a different PR'
-    if (receipt.get('commit'), receipt.get('tree')) != (checkout, tree):
-        return 'receipt checkout commit or tree differs'
-    repro, suite = receipt.get('repro'), receipt.get('run')
-    if not isinstance(repro, dict) or (repro.get('base'), repro.get('head')) != (base, head):
-        return 'repro base or head differs from the current inputs'
-    if not isinstance(suite, dict) or (suite.get('result'), suite.get('head'), suite.get('tree')) != ('PASS', checkout, tree):
-        return 'suite commit or tree differs from the current checkout'
+        raise GitHubError('no current claim: add a "## Claim" section to the PR description')
+    if not has_typed_claim(pull['body']):
+        return 'the PR needs exactly one nonempty "## Claim" section'
     recorded_claim = receipt.get('claim')
     if not isinstance(recorded_claim, str) or recorded_claim.replace('\r\n', '\n') != claim.replace('\r\n', '\n'):
         return 'receipt claim differs from the current claim'
@@ -1043,7 +1028,7 @@ def protected_risk_error(risk, error, receipt):
 
 def require(root, claim=None):
     root = Path(root)
-    tree, checkout = revision(root, 'HEAD^{tree}'), revision(root, 'HEAD')
+    checkout, tree = revision(root, 'HEAD'), revision(root, 'HEAD^{tree}')
     if not tree or not checkout:
         return 'INCOMPLETE', 'could not read the commit and tree of HEAD'
     try:
@@ -1057,24 +1042,18 @@ def require(root, claim=None):
         return 'INCOMPLETE', 'could not read the receipts: ' + (str(error) if isinstance(error, GitHubError) else 'unexpected reply')
     rejected, incomplete, issued_pulls, risks = [], [], {}, {}
     for check in runs:
-        url = check.get('html_url')
+        url = check.get('html_url') if isinstance(check, dict) else None
         problem = distrust(check)
         if problem:
             rejected.append(f'{url}: {problem}')
             continue
         try:
-            receipt = json.loads(check['output']['text'])
-        except (KeyError, TypeError, ValueError):
-            receipt = None
-        builders = receipt.get('builders') if isinstance(receipt, dict) else None
-        if not isinstance(builders, list) or not all(isinstance(model, str) for model in builders):
-            rejected.append(f'{url}: records no builders it was issued for (a receipt from before #123, '
-                            'or one too large to keep its JSON); rerun coldverify')
-            continue
-        try:
             current = pull
-            issued = receipt.get('pull_request')
-            if current is None and type(issued) is int:
+            if current is None:
+                raw = signed.read_json(check['output']['text'])
+                issued = raw.get('pull_request') if isinstance(raw, dict) else None
+                if type(issued) is not int or issued < 1:
+                    raise signed.ReceiptError('signed receipt does not identify a PR')
                 if issued not in issued_pulls:
                     try:
                         issued_pulls[issued] = live_pull(root, issued)
@@ -1083,7 +1062,21 @@ def require(root, claim=None):
                 current = issued_pulls[issued]
                 if isinstance(current, GitHubError):
                     raise current
-            problem = receipt_mismatch(root, receipt, check, checkout, tree, current, claim)
+            if current is None:
+                raise GitHubError('could not find the PR that the receipt names')
+            head, base = current['headRefOid'], current['baseRefOid']
+            if checkout != head and (not verify_repro.pr_event_applies(root)
+                                     or verify_repro.commit_parents(root, checkout) != [base, head]):
+                raise GitHubError('checkout is neither the current PR head nor its merge with the current base')
+            tree = revision(root, f'{head}^{{tree}}')
+            if not tree:
+                raise GitHubError('could not read the current PR head tree')
+            receipt = read_signed(root, check, current, tree)
+            problem = receipt_mismatch(receipt, current)
+        except (KeyError, TypeError, signed.ReceiptError) as error:
+            detail = str(error) if isinstance(error, signed.ReceiptError) else 'missing signed receipt'
+            rejected.append(f'{url}: {detail}')
+            continue
         except (GitHubError, verify_repro.NoRepro, subprocess.CalledProcessError) as error:
             incomplete.append(f'could not read the current PR inputs for {url}: {error}')
             continue
@@ -1107,18 +1100,19 @@ def require(root, claim=None):
     return 'FAIL', f'no PASS receipt from the Coldbox App for tree {tree}' + ('; rejected ' + '; '.join(rejected) if rejected else '')
 
 
-def finish(root, claim, pull, repro_code, command, verifier, pull_error=None, builders=(), publish_check=False,
+def finish(root, claim, pull, repro_code, command, verifier, pull_error=None, builders=(),
            claim_source='coldverify --claim', hashes=None, deployed=None, declared=None, suite_revision=None, flows=None,
            repro=None, criteria_adapter=None):
     root = Path(root)
     if repro is None:
         repro = read(root / REPRO_PATH)
+    is_proof = partial(proved, claim_type=(repro or {}).get('claim_type'))
     checks = {'claim': ('PASS', 'claim stated') if claim else
               ('INCOMPLETE', 'no claim: add a "## Claim" section to the PR description or pass --claim')}
     if not deployed:
         checks['repro'] = repro_check(repro_code, repro)
     if pull_error:
-        checks['receipt'] = ('INCOMPLETE', f'could not tell whether this branch has a PR, so no receipt was posted: {pull_error}')
+        checks['receipt'] = ('INCOMPLETE', f'could not tell whether this branch has a PR: {pull_error}')
     run = None if deployed else read(root / verify_trace.RESULT_PATH)
     if suite_revision:
         commit = revision(root, 'HEAD')
@@ -1144,10 +1138,11 @@ def finish(root, claim, pull, repro_code, command, verifier, pull_error=None, bu
                                                 f'to compare with --builder-model: {pull_error}')
         else:
             observations = verify_flows.proof_observations(flows, repro)
-            checks['criteria'], criteria, criteria_verifier = verify_criteria.check(root, claim, repro, list(builders), proved,
+            checks['criteria'], criteria, criteria_verifier = verify_criteria.check(root, claim, repro, list(builders), is_proof,
                                                                                     declared, flows=observations,
                                                                                     adapter=criteria_adapter)
             if (observations and checks['criteria'][0] == 'PASS' and repro_code == 2
+                    and repro.get('claim_type') not in verify_repro.TYPED_PROOFS
                     and repro.get('error') == verify_repro.NO_TEST_CASES
                     and any(name in observations for criterion in criteria for name in criterion['covered_by'])):
                 checks['repro'] = ('PASS', 'observed flows reproduced the claim on base and passed on head')
@@ -1170,24 +1165,10 @@ def finish(root, claim, pull, repro_code, command, verifier, pull_error=None, bu
                       'artifacts': artifacts(root),
                       'acceptance_criteria': criteria, 'criteria_verifier': criteria_verifier, 'risk': risk, 'suggestion': suggestion,
                       'checks': checks, 'repro': repro, 'run': run, 'flows': flows})
-    if pull:
-        pending(root, receipt, f'posting the receipt to PR #{pull[0]} was not confirmed')
-        if not post(root, pull[0], receipt):
-            receipt = settle(receipt, 'receipt', ('INCOMPLETE', f'the receipt could not be posted to PR #{pull[0]}'))
-    if publish_check:
-        pending(root, receipt, 'publishing the receipt as a check run was not confirmed')
-        url, error = publish(root, receipt)
-        if error:
-            earlier = receipt['checks'].get('receipt')
-            reason = 'the receipt was not published as a check run: ' + error
-            receipt = settle(receipt, 'receipt', ('INCOMPLETE', f'{earlier[1]}; {reason}' if earlier else reason))
-        else:
-            print(f'Coldverify-Receipt: {url}', flush=True)
     write(root, receipt, claim_source)
-    (root / PENDING_POST).unlink(missing_ok=True)
     try:
         if not deployed:
-            verify_history.record(root, receipt, proved)
+            verify_history.record(root, receipt, is_proof)
     except (OSError, subprocess.CalledProcessError) as error:
         print(f'coldverify: the receipt was not archived: {verify_repro.excerpt(error)}', file=sys.stderr, flush=True)
     summarize(receipt)
@@ -1201,7 +1182,7 @@ BUG_FIX_HELP = ('This PR is marked as a fix; add a test that fails without your 
                 '"fixes a bug", "Bug fix: yes" or "Type: bug". If it is not a fix, change those and rerun.')
 
 
-def ci_exit(receipt, bug_fix, claim_type=None):
+def ci_exit(receipt, bug_fix):
     """Require a passing suite, passing declared flows, and repro evidence for bug fixes."""
     checks = receipt['checks']
     tests_passed = receipt['run'] is not None and (checks.get('tests') or ('',))[0] == 'PASS'
@@ -1210,36 +1191,24 @@ def ci_exit(receipt, bug_fix, claim_type=None):
         broken.append('flows')
     evidence = receipt['repro'] or {}
     tests = evidence.get('tests') or []
-    bash_unavailable = fails_then_passes = invariant = False
-    wanted = (3, 0) if claim_type == 'feature' else (1, 0)
+    bash_unavailable = fails_then_passes = False
     for test in tests:
         base, head = test.get('base_exit'), test.get('head_exit')
         if test.get('name', '').endswith('.sh::bash'):
             bash_unavailable |= base not in (0, 1) or head not in (0, 1)
         else:
-            fails_then_passes |= (base, head) == wanted and (claim_type != 'feature' or test.get('kind') == 'missing-on-base')
-            invariant |= (base, head) == (0, 0) and test.get('kind') == 'acceptance'
+            fails_then_passes |= (base, head) == (1, 0)
     regressed = any(test.get('kind') == 'regression' for test in tests)
     repro = (checks.get('repro') or ('INCOMPLETE',))[0]
     unrepeated = repro != 'PASS' and any(test.get('kind') in ('flaky', 'unconfirmed') for test in tests)
-    fails_then_passes, invariant = fails_then_passes and not regressed and not unrepeated, invariant and not regressed
+    fails_then_passes = fails_then_passes and not regressed and not unrepeated
     incomplete_allowed = (repro == 'INCOMPLETE' and not bash_unavailable
                           and (evidence.get('opt_out_reason') or fails_then_passes))
-    if claim_type == 'feature' and (bash_unavailable or repro == 'FAIL' or not fails_then_passes):
-        broken.append('repro of a feature')
-    elif bug_fix and repro != 'PASS' and not incomplete_allowed:
+    if bug_fix and repro != 'PASS' and not incomplete_allowed:
         broken.append('repro of a bug fix')
-    if claim_type == 'refactor' and (bash_unavailable or not invariant):
-        broken.append('repro of a refactor')
     if broken:
         if 'repro of a bug fix' in broken:
             print(BUG_FIX_HELP, flush=True)
-        if 'repro of a feature' in broken:
-            print('This PR claims "Claim-Type: feature"; add a test that fails on base only because a name the change adds '
-                  'is missing, and passes on head.', flush=True)
-        if 'repro of a refactor' in broken:
-            print('This PR claims "Claim-Type: refactor"; change a test that passes on base and on head to show the behavior '
-                  'did not change.', flush=True)
         print(f"COLDVERIFY CI FAIL: {', '.join(broken)}", flush=True)
         return 1
     print(f"COLDVERIFY CI PASS: the receipt says {receipt['result']}. CI requires a passing test suite, "
@@ -1247,7 +1216,7 @@ def ci_exit(receipt, bug_fix, claim_type=None):
     return 0
 
 
-def receipt_proofs(body, claim, base, head):
+def receipt_proofs(body, claim, base, head, claim_type=None):
     last = body.rstrip('\n').rpartition('\n')[2]
     if not claim or not last.startswith(REPRO_BLOCK) or not last.endswith(' -->'):
         return None
@@ -1255,7 +1224,8 @@ def receipt_proofs(body, claim, base, head):
         data = json.loads(last[len(REPRO_BLOCK):-len(' -->')])
     except ValueError:
         return None
-    if not isinstance(data, dict) or (data.get('base'), data.get('head')) != (base, head):
+    if (not isinstance(data, dict) or (data.get('base'), data.get('head')) != (base, head)
+            or (data.get('claim_type') or 'bugfix') != (claim_type or 'bugfix')):
         return None
     if data.get('claim') != claim_digest(claim):
         if 'criteria_claim' in data:
@@ -1281,36 +1251,54 @@ def proof_row(test):
             and all(type(test.get(side)) is int for side in ('base_exit', 'head_exit')))
 
 
-def strict_receipt(root, number, claim, base, head):
+def strict_receipt(root, number, claim, base, head, claim_type=None):
     comments = github(root, f'issues/{number}/comments', '--paginate', '--jq', '.[]', lines=True)
     receipts = [comment for comment in comments if (comment.get('user') or {}).get('login') == RECEIPT_AUTHOR
                 and STRICT_HEADER.match(str(comment.get('body')))]
     if not receipts:
         return None, None
-    tests = receipt_proofs(receipts[-1]['body'], claim, base, head)
+    tests = receipt_proofs(receipts[-1]['body'], claim, base, head, claim_type)
     return (receipts[-1].get('html_url'), tests) if tests is not None else (None, None)
 
 
-def t3_builder(repository, number):
+def utc_second(value):
+    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z', value):
+        raise ValueError('not a UTC time')
+    return datetime.fromisoformat(value).replace(microsecond=0)
+
+
+def all_started_after_head(root, repository, head, created):
+    try:
+        runs = github(root, f'actions/runs?head_sha={head}&per_page=100', '--paginate', '--jq', '.workflow_runs[]', lines=True)
+        return (all(run['head_sha'] == head and run['repository']['full_name'].lower() == repository.lower() for run in runs)
+                and min(map(utc_second, created)) > min(utc_second(run['created_at']) for run in runs))
+    except (GitHubError, AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def t3_builder(root, repository, number, head):
     try:
         state = Path.home() / '.t3/userdata/statev2.sqlite'
         with closing(sqlite3.connect(state.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
             rows = db.execute("""
-                SELECT DISTINCT json_extract(r.payload_json, '$.modelSelection.model')
+                SELECT DISTINCT json_extract(r.payload_json, '$.modelSelection.model'),
+                       json_extract(link.value, '$.source') IS ?, json_extract(t.payload_json, '$.createdAt')
                 FROM orchestration_v2_projection_threads t
                 JOIN json_each(t.payload_json, '$.pullRequests') link
                 LEFT JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id
                 WHERE json_extract(link.value, '$.host') = 'github.com'
                   AND lower(json_extract(link.value, '$.repository')) = lower(?)
                   AND json_extract(link.value, '$.number') = ?
-                """, (repository, number)).fetchall()
+                """, ('stack-dismissed', repository, number)).fetchall()
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         raise verify_criteria.Unverified('could not read T3 launch state') from None
-    if not rows or any(not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*', model)
-                       for model, in rows):
+    active = [model for model, dismissed, _ in rows if not dismissed]
+    if not active or any(not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*', model)
+                         for model, _, _ in rows):
         raise verify_criteria.Unverified(f'no T3 builder model for {repository}#{number}')
-    models = builder_set(model for model, in rows)
-    if len(models) != 1:
+    models = builder_set(active)
+    others = [created for model, dismissed, created in rows if dismissed and model.lower() not in models]
+    if len(models) != 1 or others and not all_started_after_head(root, repository, head, others):
         raise verify_criteria.Unverified(f'conflicting T3 builder models for {repository}#{number}')
     return models[0]
 
@@ -1326,26 +1314,27 @@ def criteria_result(root, number):
               'builder_source': None, 'receipt': None,
               'acceptance_criteria': [], 'criteria_verifier': None}
     try:
-        builder = t3_builder(repository, number)
+        builder = t3_builder(root, repository, number, head)
     except verify_criteria.Unverified as error:
         return result, ('INCOMPLETE', f'builder identity unverified. {error}')
     result['builder_source'] = 'T3 PR link'
     claim = claim_from(body)
     try:
-        result['receipt'], tests = strict_receipt(root, number, claim, base, head)
-    except (GitHubError, KeyError, TypeError) as error:
+        claim_type = claim_type_from(body)
+        result['receipt'], tests = strict_receipt(root, number, claim, base, head, claim_type)
+    except (GitHubError, HostInputs, KeyError, TypeError) as error:
         return result, ('INCOMPLETE', 'could not read the receipts: ' + (str(error) if isinstance(error, GitHubError) else 'unexpected reply'))
     if tests is None:
         return result, ('INCOMPLETE', f'no strict receipt from GitHub Actions on PR #{number} for base {base}, '
                                       f'head {head} and the current claim')
     check, result['acceptance_criteria'], result['criteria_verifier'] = evaluate_criteria(
-        root, claim, base, head, builder, tests, proved)
+        root, claim, base, head, builder, tests, partial(proved, claim_type=claim_type))
     return result, check
 
 
 def evaluate_criteria(root, claim, base, head, builder, tests, is_proof, flows=None):
     if not isinstance(tests, list) or len(tests) > MAX_PROOFS or any(
-            not proof_row(test) or len(test['name']) > MAX_PROOF_NAME or '::' not in test['name'] for test in tests):
+            not proof_row(test) or len(test['name']) > MAX_PROOF_NAME or ':' ':' not in test['name'] for test in tests):
         return ('INCOMPLETE', f'the receipt lists more than {MAX_PROOFS} repro tests or a malformed test name'), [], None
     try:
         ensure_pr_history(root, base, head)
@@ -1359,7 +1348,7 @@ def observed_proof(test):
 
 
 def attested_criteria(root, *, repository, number, claim, base, head, observed_tests, is_proof=observed_proof, flows=None):
-    criteria, verifier, risk, risk_result = [], None, None, None
+    criteria, verifier, risk, risk_result, builder = [], None, None, None, None
     if os.environ.get('GITHUB_ACTIONS') == 'true' or coldbox_guest():
         check = ('INCOMPLETE', 'attested criteria require a trusted host outside CI')
     elif observed_tests is None:
@@ -1369,7 +1358,7 @@ def attested_criteria(root, *, repository, number, claim, base, head, observed_t
         check = ('INCOMPLETE', 'host observations must name the exact base and head commits')
     else:
         try:
-            builder = t3_builder(repository, number)
+            builder = t3_builder(root, repository, number, head)
         except verify_criteria.Unverified as error:
             check = ('INCOMPLETE', f'builder identity unverified. {error}')
         else:
@@ -1385,7 +1374,7 @@ def attested_criteria(root, *, repository, number, claim, base, head, observed_t
     checks = {'criteria': check}
     if risk_result:
         checks['risk'] = risk_result
-    return {'checks': checks, 'acceptance_criteria': criteria, 'criteria_verifier': verifier, 'risk': risk}
+    return {'checks': checks, 'acceptance_criteria': criteria, 'criteria_verifier': verifier, 'risk': risk, 'builder_identity': builder}
 
 
 def criteria_markdown(result, check):
@@ -1546,6 +1535,8 @@ def host_flow_cases(root, head, claim, claim_type):
 def host_manifest(root, base, head, claim, builders, claim_type=None):
     if claim_type == 'docs':
         raise HostInputs('a docs claim has no code proof for the host receipt; the merge gate checks it in the docs-only lane')
+    if claim_type == 'config':
+        raise HostInputs('config claims require strict sandbox replay, which this host receipt does not run')
     proofs = list(dict.fromkeys(HOST_PROOF.findall(claim)))
     flows = host_flow_cases(root, head, claim, claim_type)
     if not (proofs or flows):
@@ -1599,10 +1590,10 @@ def host_pull(root, number, base, head):
     return body
 
 
-def host_observations(stream, manifest, base, head, trees):
+def host_observations(stream, manifest, base, head, trees, repository=None):
     try:
-        pair = json.load(stream)
-    except ValueError as error:
+        pair = signed.read_json(stream.read())
+    except signed.ReceiptError as error:
         raise HostInputs(f'the host receipts on stdin are not JSON: {error}') from None
     wanted = json.loads(manifest)
     groups = {row['name']: kind for kind in ('proof', 'suite') for row in wanted[kind]}
@@ -1615,6 +1606,7 @@ def host_observations(stream, manifest, base, head, trees):
         tests = observation.get('tests') if isinstance(observation, dict) else None
         if not (isinstance(vm, dict) and isinstance(tests, list) and all(isinstance(test, dict) for test in tests)
                 and (receipt.get('schema'), receipt.get('mode'), receipt.get('sha')) == ('coldbox.receipt/v1', 'local', commit)
+                and (repository is None or receipt.get('repo') == repository)
                 and isinstance(receipt.get('id'), str) and vm.get('name') == receipt['id'] and vm.get('destroyed') is True
                 and (observation.get('schema'), observation.get('commit'), observation.get('tree'),
                      observation.get('suite_sha256')) == ('coldbox.suite-observation/v1', commit, trees[side], digest)):
@@ -1635,7 +1627,7 @@ def host_observations(stream, manifest, base, head, trees):
         raise HostInputs('the head host receipt does not name the separate base host receipt')
     if type(observation.get('tests_ran')) is not int or observation['tests_ran'] <= 0:
         raise HostInputs('Coldbox did not observe a positive test count on head')
-    outputs = {case['name']: json.loads(case['argv'][-1]) for case in wanted['proof'] if '::' not in case['name']}
+    outputs = {case['name']: json.loads(case['argv'][-1]) for case in wanted['proof'] if ':' ':' not in case['name']}
     rows = []
     for name, group in groups.items():
         before, after = base_rows[name], head_rows[name]
@@ -1673,17 +1665,17 @@ def typed_rows(claim_type, rows):
     classified = []
     for row in rows:
         kind = kinds.get((row['base_exit'], row['head_exit']), 'regression' if row['head_exit'] == 1 else 'unproven')
-        if claim_type == 'feature' and '::' not in row['name'] and row['head_exit'] == 0:
+        if claim_type == 'feature' and ':' ':' not in row['name'] and row['head_exit'] == 0:
             kind = 'proof' if 'head_output' in row else 'unproven'
         classified.append({**row, 'kind': kind})
     return classified
 
 
 def host_proof_check(claim_type, proofs, base_id, head_id):
-    if any('::' not in row['name'] for row in proofs):
+    if any(':' ':' not in row['name'] for row in proofs):
         qualifies = invariant if claim_type == 'refactor' else observed_proof
         missing = [row['name'] for row in proofs if not qualifies(row)
-                   or ('::' not in row['name'] and 'head_output' not in row)]
+                   or (':' ':' not in row['name'] and 'head_output' not in row)]
         return host_verdict(proofs, 'proofs') or (
             ('INCOMPLETE', 'missing the required base/head evidence for ' + ', '.join(missing)) if missing else
             ('PASS', f'proofs matched the expected outcomes in base VM {base_id} and head VM {head_id}'))
@@ -1708,7 +1700,7 @@ OWNER_EXCEPTION_KEYS = {'repository', 'pull_request', 'head', 'reason'}
 
 
 def unique_keys(pairs):
-    if len({key for key, _ in pairs}) != len(pairs):
+    if len(dict(pairs)) != len(pairs):
         raise ValueError('duplicate key')
     return dict(pairs)
 
@@ -1759,7 +1751,7 @@ def owner_exception(root, number, head):
     return None
 
 
-def host_receipt(root, number, base, head, verifier, stream=None, *, output=None):
+def host_receipt(root, number, base, head, verifier, stream=None, *, output=None, sign_key=None, signer=None):
     root = Path(root)
     if os.environ.get('GITHUB_ACTIONS') == 'true' or coldbox_guest():
         print('coldverify: --host-receipt runs only on the trusted host, never in CI or a guest', file=sys.stderr, flush=True)
@@ -1778,6 +1770,8 @@ def host_receipt(root, number, base, head, verifier, stream=None, *, output=None
         claim_type = claim_type_from(body)
         if not claim:
             raise HostInputs('no "## Claim" section in the PR description')
+        if sign_key and not has_typed_claim(body):
+            raise HostInputs('signing needs exactly one nonempty "## Claim" section')
         manifest = host_manifest(root, base, head, claim, builders, claim_type)
         if stream is None:
             if owner_exception(root, number, head):
@@ -1789,7 +1783,8 @@ def host_receipt(root, number, base, head, verifier, stream=None, *, output=None
             return 0
         ensure_pr_history(root, base, head)
         rows, observed, base_id = host_observations(stream, manifest, base, head,
-                                                    {'base': revision(root, f'{base}^{{tree}}'), 'head': tree})
+                                                    {'base': revision(root, f'{base}^{{tree}}'), 'head': tree},
+                                                    os.environ['GITHUB_REPOSITORY'] if sign_key else None)
     except (HostInputs, verify_repro.NoRepro) as error:
         checks = {'claim': ('PASS', 'claim stated') if claim else ('INCOMPLETE', 'no claim read'),
                   'repro': ('INCOMPLETE', str(error)), **dict.fromkeys(('tests', 'tamper', 'criteria'), ('INCOMPLETE', 'not run'))}
@@ -1801,7 +1796,7 @@ def host_receipt(root, number, base, head, verifier, stream=None, *, output=None
         checks['tests'] = host_verdict(suite, 'suite modules') or (
             'PASS', f"{len(suite)} suite modules passed at {head} in VM {observed['id']}")
         repro = {'result': checks['repro'][0], 'base': base, 'head': head, 'backend': 'coldbox', 'tests': proofs,
-                 **({'host': observed['host']} if isinstance(observed.get('host'), str) else {}),
+                 **({'host': observed['host']} if not sign_key and isinstance(observed.get('host'), str) else {}),
                  **({'claim_type': claim_type} if claim_type else {})}
         run = {'schema_version': 1, 'result': checks['tests'][0], 'reason': checks['tests'][1], 'head': head, 'tree': tree,
                'command': ['coldbox', 'run', '--trusted-suite', 'MANIFEST'], 'exit_code': observed['exit'],
@@ -1809,13 +1804,13 @@ def host_receipt(root, number, base, head, verifier, stream=None, *, output=None
         wanted = json.loads(manifest)
         procedure_steps = [{'step': f"{side} VM {vm}: {row['name']}",
                             'command': shlex.join(row['argv'] if kind == 'suite' else [row['name']]
-                                                  if '::' not in row['name'] else
+                                                  if ':' ':' not in row['name'] else
                                                   ['python3', '-I', GUEST_REPRO, '--case', *row['argv'][4:6]])}
                            for side, vm in (('base', base_id), ('head', observed['id']))
                            for kind in ('proof', 'suite') for row in wanted[kind]]
         checks['tamper'] = tamper_check(root, repro, claim, (number, body))
         attested = attested_criteria(root, repository=os.environ['GITHUB_REPOSITORY'], number=number, claim=claim,
-                                     base=base, head=head, observed_tests=[p for p in proofs if '::' in p['name']],
+                                     base=base, head=head, observed_tests=[p for p in proofs if ':' ':' in p['name']],
                                      flows={p['name']: {'base': p['base_output'], 'head': p['head_output']}
                                             for p in proofs if 'head_output' in p},
                                      is_proof=invariant if claim_type == 'refactor' else observed_proof)
@@ -1827,12 +1822,28 @@ def host_receipt(root, number, base, head, verifier, stream=None, *, output=None
                       'fingerprint': {'tree': tree, 'recipe': hashlib.sha256(manifest.encode()).hexdigest(), 'environment': None},
                       'pull_request': number, 'builders': builders,
                       'command': ['coldverify', '--host-receipt', str(number), base, head], 'verifier': verifier,
-                      'environment': {'host': platform.node(), 'os': platform.platform(), 'python': platform.python_version(),
+                      'environment': {'host': 'trusted-host' if sign_key else platform.node(),
+                                      'os': platform.platform(), 'python': platform.python_version(),
                                       'backend': 'coldbox', 'isolation': 'coldbox-vm', 'guest_id': None},
                       'deployed': None, 'procedure': procedure_steps, 'artifacts': [],
                       'acceptance_criteria': attested.get('acceptance_criteria', []),
                       'criteria_verifier': attested.get('criteria_verifier'), 'risk': attested.get('risk'), 'suggestion': None,
                       'checks': checks, 'repro': repro, 'run': run, 'flows': None})
+    if sign_key:
+        try:
+            target = signed.binding(os.environ.get('GITHUB_REPOSITORY'), number, base, head, tree)
+            if repro is None:
+                raise signed.ReceiptError('signing needs a bound pair of Coldbox host observations')
+            data = signed.sign({**receipt, 'builder_identity': attested.get('builder_identity')},
+                               target, signer, sign_key, root)
+        except signed.ReceiptError as error:
+            print(f'COLDVERIFY RECEIPT INCOMPLETE: {error}', file=sys.stderr, flush=True)
+            return 2
+        if output is None:
+            sys.stdout.write(data.decode())
+        else:
+            output['data'] = signed.read_json(data)
+        return CODES.get(receipt['result'], 1)
     if len(json.dumps(receipt, indent=2)) > CHECK_TEXT_LIMIT:
         receipt = settle({**receipt, 'claim': '', 'builders': [], 'procedure': [], 'acceptance_criteria': [], 'criteria_verifier': None,
                           'risk': None, 'repro': None, 'run': None,

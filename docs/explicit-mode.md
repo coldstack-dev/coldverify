@@ -6,7 +6,7 @@ error, the reason says the test may need network rather than the fix being wrong
 that, so the verdict stays FAIL.
 
 `coldverify --base SHA --head SHA --test-command COMMAND [--install-command COMMAND] [--claim TEXT]` verifies a change for a caller that has no
-`.fleet/verify.*` recipe or PR, such as ColdContribute. Run it in a clean checkout of `--head`
+`.fleet/verify.*` recipe or PR. Run it in a clean checkout of `--head`
 that also holds `--base`, an ancestor of `--head`.
 
 1. Coldverify makes a throwaway worktree at `--base`, with the head's added or changed test files (the repro test-path

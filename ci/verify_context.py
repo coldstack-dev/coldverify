@@ -132,17 +132,22 @@ def host_name():
     return coldbox_guest() or platform.node()
 
 
+def has_verification_skill(root):
+    return any(root.glob('.*/skills/verify-*/SKILL.md'))
+
+
 REDACTED = '[REDACTED]'
 SECRET_NAME = re.compile(r'token|secret|passw|api[_-]?key|credential|private[_-]?key', re.IGNORECASE)
+TOKEN = re.compile(r'\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{16,}'
+                   r'|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}')
 REDACTIONS = [
     (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)', re.DOTALL), REDACTED),
     (re.compile(r'(?i)(\bauthorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+'), r'\1' + REDACTED),
-    (re.compile(r'(?i)(\b[\w.-]*(?:token|secret|passw\w*|api[_-]?key|credential\w*)[\w.-]*\s*[=:]\s*)("[^"\n]*"|\'[^\'\n]*\'|[^\s,;]+)'),
-     r'\1' + REDACTED),
+    (re.compile(r'(?i)((?<![\w.-])(?=[\w.-]*?(?:token|secret|passw|api[_-]?key|credential))[\w.-]+\s*[=:]\s*)'
+                r'("[^"\n]*"|\'[^\'\n]*\'|[^\s,;]+)'), r'\1' + REDACTED),
     (re.compile(r'(://)[^/\s:@]+:[^/\s@]+@'), r'\1' + REDACTED + '@'),
-    (re.compile(r'\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{16,}'
-                r'|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}'
-                r'|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'), REDACTED),
+    (re.compile(TOKEN.pattern + r'|\beyJ[A-Za-z0-9_-]{10,}((?:\.[A-Za-z0-9_-]{10,}){2})?'),
+     lambda match: REDACTED if match[1] else TOKEN.sub(REDACTED, match[0])),
 ]
 
 

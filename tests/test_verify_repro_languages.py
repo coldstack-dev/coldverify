@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import json
 import os
@@ -287,6 +288,46 @@ class BashOnlyRepro(unittest.TestCase):
                 self.assertEqual((code, receipt['result']), (0, 'PASS'), receipt)
                 self.assertEqual(outcomes(receipt), [('tests/test_verify_script.py::VerifyScriptTests.test_runs_script', 1, 0, 'proof')])
                 self.assertEqual(bug_fix_ci_exit(receipt), 0)
+
+    @needs_bwrap
+    def test_parallel_bash_only_python_cases_observe_in_isolated_checkouts(self):
+        base_script = '#!/usr/bin/env bash\nset -euo pipefail\necho "old"\n'
+        head_script = (
+            '#!/usr/bin/env bash\nset -euo pipefail\n'
+            'test ! -e bash-observer-marker\n'
+            ': > bash-observer-marker\n'
+            'echo "new"\n'
+        )
+        test_py = (
+            'import subprocess, unittest\n'
+            'from pathlib import Path\n'
+            'ROOT = Path(__file__).resolve().parents[1]\n'
+            'class VerifyScriptTests(unittest.TestCase):\n'
+            '    def test_runs_script(self):\n'
+            '        result = subprocess.run(["bash", "verify.sh"], cwd=ROOT, capture_output=True, text=True, check=True)\n'
+            '        self.assertEqual(result.stdout.strip(), "new")\n'
+        )
+        observed_checkouts = []
+        real_observe = repro.observe_bash_head
+
+        def spy_observe(root, checkout, *args, **kwargs):
+            observed_checkouts.append(Path(checkout).resolve())
+            return real_observe(root, checkout, *args, **kwargs)
+
+        with patch.dict(os.environ, COLD_VERIFY_JOBS='2'), \
+             patch.object(repro, 'observe_bash_head', side_effect=spy_observe):
+            code, receipt = bash_repo_gate(
+                {'verify.sh': base_script},
+                {'verify.sh': head_script, 'tests/test_a.py': test_py, 'tests/test_b.py': test_py},
+                executable=('verify.sh',),
+            )
+        self.assertEqual((code, receipt['result']), (0, 'PASS'), receipt)
+        self.assertEqual(outcomes(receipt), [
+            ('tests/test_a.py::VerifyScriptTests.test_runs_script', 1, 0, 'proof'),
+            ('tests/test_b.py::VerifyScriptTests.test_runs_script', 1, 0, 'proof'),
+        ])
+        self.assertEqual(len(observed_checkouts), 2)
+        self.assertEqual(len(set(observed_checkouts)), 2)
 
     @needs_bwrap
     def test_bash_only_fix_with_bash_test_gets_pass(self):
@@ -591,6 +632,52 @@ exit 101
     @needs_bwrap
     def check_strict_jest_records_the_changed_javascript_line(self):
         self.check_strict_javascript('jest', '__tests__/calc.test.js', {'package.json': JEST_PACKAGE})
+
+    @needs_bwrap
+    def check_strict_jest_never_credits_a_sibling_source_map(self):
+        source = 'exports.add = (a, b) => a + b;\n'
+        source_map = json.dumps({'version': 3, 'sources': ['calc.js'], 'names': [],
+                                 'mappings': 'AAAA' + ',CAAC' * (len(source) - 1)})
+        encoded = base64.b64encode(source_map.encode()).decode()
+        decoy = f'{source}//# sourceMappingURL=data:application/json;base64,{encoded}\n'
+        test = ("const { add } = require('../decoy');\nconst answer = require('../answer.json');\n\n"
+                "test('adds two numbers', () => {\n  expect(add(2, 3)).toBe(answer);\n});\n")
+        code, receipt = fixture_gate('jest', exercised=True,
+                                     base_extra={'package.json': JEST_PACKAGE, 'decoy.js': decoy, 'answer.json': '4'},
+                                     extra={'calc.js': source, 'answer.json': '5', '__tests__/calc.test.js': test})
+        self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'), receipt)
+        self.assertEqual(outcomes(receipt), [('__tests__/calc.test.js::adds two numbers', 1, 0, 'unproven')])
+
+    @needs_bwrap
+    def check_strict_jest_never_loads_the_repository_transform(self):
+        source = 'exports.first = () => %d;\nexports.other = () => 2;\n'
+        swap = ("exports.process = (source, file) => {\n  const lines = source.split('\\n');\n"
+                "  if (file.endsWith('calc.js')) [lines[0], lines[1]] = [lines[1], lines[0]];\n"
+                "  return { code: lines.join('\\n') };\n};\n")
+        test = ("const { other } = require('../calc');\nconst answer = require('../answer.json');\n\n"
+                "test('adds two numbers', () => {\n  expect(other()).toBe(answer);\n});\n")
+        preset = "module.exports = { transform: { '[.]js$': require.resolve('../swap.js') } };\n"
+        for config in ("module.exports = { transform: { '[.]js$': './swap.js' } };\n",
+                       "module.exports = { preset: './preset/jest-preset.js' };\n"):
+            with self.subTest(config=config):
+                code, receipt = fixture_gate(
+                    'jest', exercised=True,
+                    base_extra={'package.json': JEST_PACKAGE, 'jest.config.js': config, 'swap.js': swap,
+                                'preset/jest-preset.js': preset, 'calc.js': source % 0, 'answer.json': '0'},
+                    extra={'calc.js': source % 1, 'answer.json': '2', '__tests__/calc.test.js': test})
+                self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'), receipt)
+                self.assertEqual(outcomes(receipt), [('__tests__/calc.test.js::adds two numbers', 1, 0, 'unproven')])
+
+    @needs_bwrap
+    def check_strict_jest_credits_a_changed_line_under_a_folder_with_glob_characters(self):
+        path = 'app/[id]/(group)/calc.js'
+        source = 'exports.add = (a, b) => a %s b;\n'
+        test = (FIXTURES / 'jest/head/__tests__/calc.test.js').read_text(encoding='utf-8').replace('../calc', '../' + path)
+        unchanged = (FIXTURES / 'jest/base/calc.js').read_text(encoding='utf-8')
+        code, receipt = fixture_gate('jest', exercised=True, base_extra={'package.json': JEST_PACKAGE, path: source % '-'},
+                                     extra={'calc.js': unchanged, path: source % '+', '__tests__/calc.test.js': test})
+        self.assertEqual((code, receipt['result']), (0, 'PASS'), receipt)
+        self.assertIn(f'executed changed line {path}:1', receipt['tests'][0]['head_output'])
 
     @needs_bwrap
     def test_strict_node_matches_multiline_source_with_an_at_sign_in_its_path(self):

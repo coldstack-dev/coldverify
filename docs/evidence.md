@@ -29,10 +29,8 @@ the shared schema requires both. A strict run copies the inventoried artifacts a
 The checkout's receipt, Markdown, marker and shared-record paths follow that pointer.
 To read several files together, read the pointer once and use that directory as
 the root for every `.cold/...` path. The bundle reader does this automatically.
-A failed publication exits 2 and leaves the last completed set available. An
-unconfirmed PR post or check publication leaves the attempted run ID and an
-INCOMPLETE diagnostic in `.cold/verify-pending.json`. The first run also exposes
-that diagnostic at the JSON receipt path until a completed set is available.
+A failed local write exits 2 and leaves the last completed set available.
+The trusted App publisher runs separately and reads signed host evidence.
 When a command finishes without a strict receipt (including `--compat` and the
 docs-only lane), it publishes only a fresh cleanup marker. Its public receipt
 and record paths then resolve to no file. Under the writer lock, each new run
@@ -124,7 +122,7 @@ artifact URL.
 
 ## For other products
 
-**Proof of change (ColdPass, ColdContribute).** When `coldverify` is on `PATH`,
+**Proof of change (ColdPass).** When `coldverify` is on `PATH`,
 run it in the checkout of the exact revision:
 
 ```sh

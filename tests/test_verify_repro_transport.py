@@ -1,3 +1,5 @@
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import io
 import json
 import os
 import subprocess
@@ -11,6 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ci'))
 import verify_backend
 import verify_context
+import verify_policy
 import verify_repro_transport as transport
 import synthetic_policy
 
@@ -32,7 +35,7 @@ class NativeReproTransport(unittest.TestCase):
             with patch.dict(os.environ, {'COLDBOX_GUEST': '1'}), \
                  patch.object(verify_context, 'COLDBOX_HOST_FILE', marker), \
                  patch.object(transport, 'prepare', return_value=request), \
-                 patch.object(transport.subprocess, 'check_output', return_value='linux-generic\n'), \
+                 patch.object(verify_policy, 'platform_for', return_value='linux-generic'), \
                  patch.object(transport.platform, 'node', return_value='outsider-box'), \
                  patch.object(transport.platform, 'system', return_value='Linux'), \
                  patch.object(transport.verify_repro, 'gate', return_value=0) as gate:
@@ -41,7 +44,7 @@ class NativeReproTransport(unittest.TestCase):
 
     def test_windows_repro_is_blocked_before_any_ssh(self):
         with patch.object(transport, 'prepare', return_value={'details': ['fix', '', 'base', 'head']}), \
-             patch.object(transport.subprocess, 'check_output', return_value='windows\n'), \
+             patch.object(verify_policy, 'platform_for', return_value='windows'), \
              patch.object(transport.subprocess, 'run') as remote:
             self.assertEqual(transport.run(Path.cwd()), 1)
         remote.assert_not_called()
@@ -140,7 +143,7 @@ class InfrastructureErrorsAreIncomplete(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(transport, 'prepare', return_value={'details': ['fix', '', 'base', 'head'], 'checkout': 'head'}), \
-             patch.object(transport.subprocess, 'check_output', return_value='linux\n'), \
+             patch.object(verify_policy, 'platform_for', return_value='linux'), \
              patch.object(transport.platform, 'node', return_value='control-a'), \
              patch.object(transport.subprocess, 'run', side_effect=ssh), \
              patch.object(transport.subprocess, 'Popen') as tar, \
@@ -156,7 +159,7 @@ class InfrastructureErrorsAreIncomplete(unittest.TestCase):
             subprocess.run(['git', '-C', tmp, 'init', '-q'], check=True)
             request = {'details': ['fix', '', 'f' * 40, 'e' * 40], 'checkout': 'e' * 40}
             with patch.object(transport, 'prepare', return_value=request), \
-                 patch.object(transport.subprocess, 'check_output', return_value='linux\n'), \
+                 patch.object(verify_policy, 'platform_for', return_value='linux'), \
                  patch.object(transport.platform, 'node', return_value='control-a'):
                 self.assertEqual(transport.run(Path(tmp)), 2)
             evidence = self.evidence(tmp)
@@ -166,12 +169,12 @@ class InfrastructureErrorsAreIncomplete(unittest.TestCase):
     def test_a_connection_lost_after_the_transfer_is_incomplete(self):
         def ssh(command, **kwargs):
             if command[0] == 'ssh' and 'verify_repro_transport.py --remote' in command[-1]:
-                return subprocess.CompletedProcess(command, 255, stdout='Connection to runner-a closed by remote host.')
+                return subprocess.CompletedProcess(command, 255, stdout='', stderr='Connection to runner-a closed by remote host.')
             return subprocess.CompletedProcess(command, 0, stderr='')
 
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(transport, 'prepare', return_value={'details': ['fix', '', 'base', 'head'], 'checkout': 'head'}), \
-             patch.object(transport.subprocess, 'check_output', return_value='linux\n'), \
+             patch.object(verify_policy, 'platform_for', return_value='linux'), \
              patch.object(transport.platform, 'node', return_value='control-a'), \
              patch.object(transport.subprocess, 'run', side_effect=ssh), \
              patch.object(transport.subprocess, 'Popen') as tar, \
@@ -185,7 +188,7 @@ class InfrastructureErrorsAreIncomplete(unittest.TestCase):
     def test_a_local_staging_error_is_incomplete_with_the_error(self):
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(transport, 'prepare', return_value={'details': ['fix', '', 'base', 'head'], 'checkout': 'head'}), \
-             patch.object(transport.subprocess, 'check_output', return_value='linux\n'), \
+             patch.object(verify_policy, 'platform_for', return_value='linux'), \
              patch.object(transport.platform, 'node', return_value='control-a'), \
              patch.object(transport.verify_repro, 'setup_git'), \
              patch.object(transport.shutil, 'rmtree'), \
@@ -203,6 +206,114 @@ def stage_without_git(_, *args):
         Path(args[-1]).mkdir()
 
 
+CHILD = '''import os, sys
+if '--remote' not in sys.argv[-1]:
+    if sys.argv[-1].startswith('tar '):
+        sys.stdin.buffer.read()
+    sys.exit(0)
+for fd, text in {writes!r}:
+    data = text.encode()
+    while data:
+        data = data[os.write(fd, data):]
+sys.exit({code})
+'''
+
+
+class ReceiptStream(unittest.TestCase):
+    PREFIX = 'COLD_REPRO_RECEIPT '
+    DIAGNOSTIC = 'INCOMPLETE: repro gate: proof does not exercise the change\n'
+
+    def receipt(self, **changes):
+        return {'result': 'PASS', 'base': 'a' * 40, 'head': 'b' * 40, 'claim_type': 'bugfix', 'host': 'guest-a', 'platform': 'linux',
+                'tests': [{'name': f'case_{number}', 'base_output': 'x' * 300} for number in range(200)], **changes}
+
+    def line(self, **changes):
+        return self.PREFIX + json.dumps(self.receipt(**changes)) + '\n'
+
+    def transfer(self, writes, code, exercised=False, host='guest-a'):
+        """Run the transport against a local child that makes these (fd, text) writes in order."""
+        @contextmanager
+        def shell(_):
+            yield [sys.executable, str(child)], host
+
+        request = {'details': ['fix', '', 'a' * 40, 'b' * 40], 'branch': 'fix/x', 'checkout': 'b' * 40}
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, COLD_VERIFY_BACKEND='coldbox'), \
+             patch.object(transport, 'prepare', return_value=request), \
+             patch.object(verify_policy, 'platform_for', return_value='linux'), \
+             patch.object(transport.verify_repro, 'setup_git', side_effect=stage_without_git), \
+             patch.object(verify_backend, 'shell', side_effect=shell), \
+             redirect_stdout(out), redirect_stderr(err):
+            child = Path(tmp) / 'child.py'
+            child.write_text(CHILD.format(writes=writes, code=code), encoding='utf-8')
+            exit_code = transport.run(Path(tmp), force=True, exercised=exercised, claim_type='bugfix')
+            evidence = json.loads((Path(tmp) / '.cold/verify-repro.json').read_text(encoding='utf-8'))
+        return exit_code, evidence, out.getvalue(), err.getvalue()
+
+    def test_stderr_inside_a_large_receipt_keeps_the_receipt_and_the_diagnostics(self):
+        noise = self.DIAGNOSTIC * 4000
+        for result, child_code, expected in (('PASS', 0, 0), ('INCOMPLETE', 2, 2), ('FAIL', 1, 1), ('PASS', 1, 1), ('INCOMPLETE', 0, 2)):
+            with self.subTest(result=result, child_code=child_code):
+                line = self.line(result=result)
+                code, evidence, out, err = self.transfer(
+                    [(1, 'case_0: base=1 head=0\n'), (1, line[:4096]), (2, noise), (1, line[4096:])], child_code)
+                self.assertEqual((code, out), (expected, 'case_0: base=1 head=0\n'))
+                self.assertTrue(err == noise, 'the diagnostics changed')
+                self.assertEqual(evidence, {**self.receipt(result=result), 'backend': 'coldbox'})
+
+    def test_an_exercised_repro_keeps_its_verdict_when_stderr_splits_the_receipt(self):
+        line = self.line(result='INCOMPLETE')
+        code, evidence, out, err = self.transfer(
+            [(1, 'Repro gate: INCOMPLETE\n'), (1, line[:4096]), (2, self.DIAGNOSTIC), (1, line[4096:])], 2, exercised=True)
+        self.assertEqual((code, out, err), (2, 'Repro gate: INCOMPLETE\n', self.DIAGNOSTIC))
+        self.assertEqual(evidence, {**self.receipt(result='INCOMPLETE'), 'backend': 'coldbox'})
+
+    def test_a_receipt_on_stderr_is_not_a_receipt(self):
+        code, evidence, _, _ = self.transfer([(2, self.line())], 0)
+        self.assertEqual((code, evidence['result']), (1, 'FAIL'))
+        self.assertIn('native repro returned no receipt: ', evidence['error'])
+
+    def test_a_missing_malformed_or_repeated_receipt_fails(self):
+        for name, stdout, error in (('missing', 'no receipt here\n', 'returned no receipt: no receipt here ' + self.DIAGNOSTIC.strip()),
+                                    ('repeated', self.line() * 2, 'returned no receipt: '),
+                                    ('truncated', self.line()[:4096], 'Unterminated string'),
+                                    ('empty', self.PREFIX + '\n', 'Expecting value'),
+                                    ('not an object', self.PREFIX + '[]\n', 'receipt commit differs')):
+            with self.subTest(name):
+                code, evidence, _, err = self.transfer([(1, stdout), (2, self.DIAGNOSTIC)], 0)
+                self.assertEqual((code, evidence['result'], evidence['backend']), (1, 'FAIL', 'coldbox'))
+                self.assertIn(error, evidence['error'])
+                self.assertTrue(err.startswith(self.DIAGNOSTIC), err)
+
+    def test_a_receipt_with_changed_bindings_fails(self):
+        for change in ({'base': 'c' * 40}, {'head': 'c' * 40}, {'claim_type': 'feature'}, {'host': 'guest-b'}, {'host': None},
+                       {'platform': 'darwin'}):
+            with self.subTest(change):
+                code, evidence, _, _ = self.transfer([(1, self.line(**change)), (2, self.DIAGNOSTIC)], 0)
+                self.assertEqual(code, 1)
+                self.assertEqual(evidence, {'result': 'FAIL', 'error': 'native repro receipt commit differs', 'backend': 'coldbox'})
+
+    def test_a_receipt_host_that_is_not_a_string_fails(self):
+        for value, host in ((42, '42'), (None, 'none')):
+            with self.subTest(value):
+                code, evidence, _, _ = self.transfer([(1, self.line(host=value))], 0, host=host)
+                self.assertEqual((code, evidence), (1, {
+                    'result': 'FAIL', 'error': 'native repro receipt commit differs', 'backend': 'coldbox'}))
+
+    def test_a_lost_connection_names_the_ssh_error_and_never_passes(self):
+        lost = 'Connection to guest-a closed by remote host.\n'
+        code, evidence, out, err = self.transfer([(1, 'case_0: base=1 head=0\n'), (2, lost)], 255)
+        self.assertEqual((code, evidence), (2, {
+            'result': 'INCOMPLETE', 'backend': 'coldbox',
+            'error': 'lost the connection to guest-a: case_0: base=1 head=0 ' + lost.strip()}))
+        self.assertEqual(out, 'case_0: base=1 head=0\n')
+        self.assertTrue(err.startswith(lost), err)
+        for name, stdout in (('truncated', self.line()[:4096]), ('complete', self.line())):
+            with self.subTest(name):
+                self.assertEqual(self.transfer([(1, stdout), (2, lost)], 255)[0], 1)
+
+
 class ColdboxGuestRepro(unittest.TestCase):
     def run_repro(self, marker_text, release='6.8.0-generic', node='coldbox-job-7'):
         request = {'details': ['fix', '', 'base', 'head'], 'checkout': 'head'}
@@ -212,7 +323,7 @@ class ColdboxGuestRepro(unittest.TestCase):
                 marker.write_text(marker_text)
             with patch.object(verify_context, 'COLDBOX_HOST_FILE', marker), \
                  patch.object(transport, 'prepare', return_value=request), \
-                 patch.object(transport.subprocess, 'check_output', return_value='linux\n'), \
+                 patch.object(verify_policy, 'platform_for', return_value='linux'), \
                  patch.object(transport.platform, 'node', return_value=node), \
                  patch.object(transport.platform, 'system', return_value='Linux'), \
                  patch.object(transport.platform, 'release', return_value=release), \
@@ -308,7 +419,7 @@ class RemoteStaging(unittest.TestCase):
             return real_copy(source, destination)
 
         with patch.object(transport, 'prepare', return_value={'details': ['fix', '', 'base', 'head'], 'checkout': 'head'}), \
-             patch.object(transport.subprocess, 'check_output', return_value='linux\n'), \
+             patch.object(verify_policy, 'platform_for', return_value='linux'), \
              patch.object(transport.platform, 'node', return_value='control-a'), \
              patch.object(transport.subprocess, 'run'), \
              patch.object(transport.subprocess, 'Popen'), \
@@ -319,6 +430,46 @@ class RemoteStaging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as remote:
             for source, name in copied:
                 real_copy(source, Path(remote) / name)
-            result = subprocess.run([sys.executable, '-I', '-c', 'import sys; sys.path.insert(0, "."); import verify_repro_transport'],
+            result = subprocess.run([sys.executable, '-I', '-c', 'import sys; sys.path.insert(0, "."); import verify_repro_transport, verify_parallel'],
                                     cwd=remote, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_transfer_forwards_jobs_only_when_set_and_remote_restores_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage = Path(folder)
+            base_request = {'details': ['fix', '', 'base', 'head'], 'branch': 'feat/x',
+                            'checkout': 'head', 'force': True, 'reason': None, 'event': ''}
+            with patch.dict(os.environ, {'COLD_VERIFY_JOBS': '3'}, clear=False), \
+                 patch.object(transport.subprocess, 'run', side_effect=OSError('stop')):
+                with self.assertRaises(OSError):
+                    transport.transfer(stage, stage, dict(base_request), 'linux', 'host-a', ['ssh'], True)
+            with_jobs = json.loads((stage / 'request.json').read_text(encoding='utf-8'))
+            self.assertEqual(with_jobs.get('jobs'), '3')
+
+            env_without = {k: v for k, v in os.environ.items() if k != 'COLD_VERIFY_JOBS'}
+            with patch.dict(os.environ, env_without, clear=True), \
+                 patch.object(transport.subprocess, 'run', side_effect=OSError('stop')):
+                with self.assertRaises(OSError):
+                    transport.transfer(stage, stage, dict(base_request), 'linux', 'host-a', ['ssh'], True)
+            without_jobs = json.loads((stage / 'request.json').read_text(encoding='utf-8'))
+            self.assertNotIn('jobs', without_jobs)
+
+            seen_jobs = []
+
+            def fake_gate(checkout, *args, **kwargs):
+                seen_jobs.append(os.environ.get('COLD_VERIFY_JOBS'))
+                evidence = checkout / '.cold/verify-repro.json'
+                evidence.parent.mkdir(parents=True, exist_ok=True)
+                evidence.write_text('{"result": "PASS"}\n', encoding='utf-8')
+                return 0
+
+            (stage / 'request.json').write_text(json.dumps(with_jobs), encoding='utf-8')
+            with patch.dict(os.environ, env_without, clear=True), \
+                 patch.object(transport.platform, 'system', return_value='Linux'), \
+                 patch.object(transport.platform, 'release', return_value='6.8.0-generic'), \
+                 patch.object(transport.platform, 'node', return_value='host-a'), \
+                 patch.object(transport.subprocess, 'run'), \
+                 patch.object(transport.verify_repro, 'gate', side_effect=fake_gate):
+                code = transport.remote(stage)
+            self.assertEqual(code, 0)
+            self.assertEqual(seen_jobs, ['3'])

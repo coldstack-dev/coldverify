@@ -135,18 +135,21 @@ class FlakyInTheStrictSandbox(Replay, unittest.TestCase):
         real = repro.isolated_test
         again = []
 
-        def sandbox_fails_on_the_second_rerun(root, writable, command, directory, *args, **kwargs):
+        def sandbox_fails_for_b(root, writable, command, directory, *args, **kwargs):
             if '--case' in command and directory.name == 'base-again':
-                again.append(command)
-                if len(again) == 2:
+                name = command[command.index('--case') + 2]
+                again.append(name)
+                if name == 'Check.test_b_steady':
                     raise repro.NoRepro('the sandbox did not start (exit 1)')
             return real(root, writable, command, directory, *args, **kwargs)
 
         body = STEADY.replace('test_steady', 'test_a_steady') + STEADY.replace('test_steady', 'test_b_steady')
-        with patch.object(repro, 'isolated_test', sandbox_fails_on_the_second_rerun):
+        with patch.object(repro, 'isolated_test', sandbox_fails_for_b):
             code, evidence, _ = self.replay(body, exercised=True)
         self.assertEqual((code, evidence['result']), (2, 'INCOMPLETE'))
         self.assertIn('the sandbox did not start', evidence['error'])
+        self.assertCountEqual(again, ['Check.test_a_steady', 'Check.test_b_steady'])
+        self.assertEqual(list(self.kinds(evidence)), ['test_a_steady', 'test_b_steady'])
         self.assertEqual(self.kinds(evidence), {'test_a_steady': 'unproven', 'test_b_steady': 'unconfirmed'})
         receipt = {'result': 'INCOMPLETE', 'run': {'result': 'PASS'}, 'repro': evidence,
                    'checks': {'repro': verify_receipt.repro_check(code, evidence), 'tests': ('PASS', '9 tests ran fresh and passed')}}

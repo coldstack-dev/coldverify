@@ -148,7 +148,7 @@
               "type": "object",
               "additionalProperties": false,
               "required": ["strategy", "name"],
-              "properties": {"strategy": {"enum": ["repro", "missing-on-base", "flow"]}, "name": {"type": "string", "minLength": 1}}
+              "properties": {"strategy": {"enum": ["repro", "missing-on-base", "invariant", "flow"]}, "name": {"type": "string", "minLength": 1}}
             }
           },
           "used": {"type": "boolean"}
@@ -203,7 +203,7 @@
               "name": {"type": "string"},
               "base_exit": {"type": "integer"},
               "head_exit": {"type": "integer"},
-              "kind": {"enum": ["proof", "missing-on-base", "acceptance", "unchanged", "regression", "unproven", "flaky", "unconfirmed"]},
+              "kind": {"enum": ["proof", "missing-on-base", "acceptance", "invariant", "unchanged", "regression", "unproven", "flaky", "unconfirmed"]},
               "base_output": {"type": "string"},
               "head_output": {"type": "string"},
               "commands": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}
@@ -217,7 +217,7 @@
         "backend": {"$ref": "#/$defs/backend"},
         "opt_out_reason": {"type": ["string", "null"]},
         "error": {"type": "string"},
-        "claim_type": {"enum": ["bugfix", "feature", "refactor"]}
+        "claim_type": {"enum": ["bugfix", "feature", "refactor", "config"]}
       }
     },
     "flows": {

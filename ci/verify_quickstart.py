@@ -34,6 +34,7 @@ def init(output=None):
         return 1
     if output is None:
         print(f'Wrote {WORKFLOW}')
+        print('Its job needs a self-hosted runner: runs-on [self-hosted, coldbox]. GitHub-hosted runners do not match.')
     else:
         output['data'] = {'workflow': str(WORKFLOW)}
     return 0

@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / 'ci'))
 import verify_flows
 import verify_criteria
 import verify_receipt
+from receipt_fixture import ReceiptKey, signed
 from verify_context import host_name
 
 SCHEMA_PATH = ROOT / 'ci/verify-receipt.schema.json'
@@ -86,12 +87,16 @@ if args[:1] == ['api']:
     print(json.dumps({'id': 9, 'html_url': 'https://github.com/o/r/runs/9'}))
     sys.exit(0)
 if args[:2] == ['pr', 'view']:
-    if 'FAKE_GH_BODY' not in os.environ:
+    if 'FAKE_GH_CACHE_BODY_PATH' in os.environ:
+        body = Path(os.environ['FAKE_GH_CACHE_BODY_PATH']).read_text()
+    elif 'FAKE_GH_BODY' in os.environ:
+        lookups = Path(os.environ['FAKE_GH_LOG']).read_text().count('"view"')
+        body = os.environ['FAKE_GH_BODY_LATER'] if lookups > 1 and 'FAKE_GH_BODY_LATER' in os.environ else os.environ['FAKE_GH_BODY']
+    else:
         print(os.environ.get('FAKE_GH_VIEW_ERROR', 'no pull requests found for branch "fixture"'), file=sys.stderr)
         sys.exit(1)
-    lookups = Path(os.environ['FAKE_GH_LOG']).read_text().count('"view"')
-    body = os.environ['FAKE_GH_BODY_LATER'] if lookups > 1 and 'FAKE_GH_BODY_LATER' in os.environ else os.environ['FAKE_GH_BODY']
-    print(json.dumps({'number': 7, 'body': body}))
+    repro = json.loads(os.environ.get('FAKE_REPRO_EVIDENCE', '{}'))
+    print(json.dumps({'number': 7, 'body': body, 'baseRefOid': repro.get('base'), 'headRefOid': repro.get('head')}))
     sys.exit(0)
 if os.environ.get('FAKE_GH_KILL_POSTER'):
     os.kill(os.getppid(), 9)
@@ -600,7 +605,7 @@ class Receipt(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(receipt['claim'], 'Fixes login')
         self.assertIn('the claim differs from the "## Claim" section of PR #7', receipt['checks']['tamper'][1])
-        self.assertIn('coldverify INCOMPLETE', self.gh_calls('comment')[0]['body'])
+        self.assertEqual(self.gh_calls('comment'), [])
 
     def test_a_claim_edited_during_a_pull_request_event_run_is_read_live(self):
         event = self.repo.parent / 'event.json'
@@ -708,16 +713,13 @@ class Receipt(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn('not run fresh (skipped or cached): unit', receipt['reason'])
 
-    def test_the_claim_section_of_the_pull_request_is_the_claim_and_the_receipt_is_posted(self):
+    def test_the_claim_section_of_the_pull_request_is_the_claim_in_the_local_receipt(self):
         body = f'Intro\n\n## Claim\nThe parser rejects empty input.\n\n## Evidence\nmore\nBuilder-Model: {criteria_shim.BUILDER}\n'
         result, receipt = self.coldverify(FAKE_GH_BODY=body)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(receipt['claim'], 'The parser rejects empty input.')
         self.assertEqual(receipt['pull_request'], 7)
-        (call,) = self.gh_calls('comment')
-        self.assertEqual(call['args'][:3], ['pr', 'comment', '7'])
-        self.assertIn('coldverify PASS', call['body'])
-        self.assertIn(self.head, call['body'])
+        self.assertEqual(self.gh_calls('comment'), [])
 
     def test_a_claim_heading_with_windows_line_endings_is_read(self):
         result, receipt = self.coldverify(FAKE_GH_BODY=f'## Claim\r\nRejects empty input\r\n\r\n## Evidence\r\nmore\r\nBuilder-Model: {criteria_shim.BUILDER}\r\n')
@@ -782,109 +784,24 @@ class Receipt(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(receipt['claim'], '')
 
-    def test_a_receipt_that_cannot_be_posted_is_incomplete(self):
-        result, receipt = self.coldverify(FAKE_GH_BODY='## Claim\nShips it\n', FAKE_GH_EXIT='1')
-        self.assertEqual(result.returncode, 2)
-        self.assertEqual(receipt['checks']['receipt'], ['INCOMPLETE', 'the receipt could not be posted to PR #7'])
-
-    def test_a_run_killed_while_posting_leaves_no_pass_receipt(self):
-        result, receipt = self.coldverify(FAKE_GH_BODY=f'## Claim\nShips it\n\n## Builder\nBuilder-Model: {criteria_shim.BUILDER}\n',
-                                          FAKE_GH_KILL_POSTER='1')
-        self.assertEqual(result.returncode, -9, result.stdout + result.stderr)
-        self.assertEqual(receipt['result'], 'INCOMPLETE')
-        self.assertEqual(receipt['checks']['receipt'], ['INCOMPLETE', 'posting the receipt to PR #7 was not confirmed'])
-        self.assertEqual(schema_errors(receipt), [])
-        (call,) = self.gh_calls('comment')
-        self.assertIn('coldverify PASS', call['body'])
-
-    def test_killed_poster_records_the_new_attempt_and_preserves_the_completed_receipt(self):
-        _, completed = self.coldverify('--claim', 'First claim')
-        result, published = self.coldverify(FAKE_GH_BODY='## Claim\nSecond claim\n', FAKE_GH_KILL_POSTER='1')
-        self.assertEqual(result.returncode, -9)
-        self.assertEqual(published, completed)
-        pending = json.loads((self.repo / '.cold/verify-pending.json').read_bytes())
-        self.assertEqual(pending['result'], 'INCOMPLETE')
-        self.assertEqual(pending['checks']['receipt'], ['INCOMPLETE', 'posting the receipt to PR #7 was not confirmed'])
-        self.assertEqual(pending['claim'], 'Second claim')
-        self.assertNotEqual(pending['run_id'], completed['run_id'])
-
-    def test_a_trusted_ci_run_publishes_the_receipt_as_a_check_run_bound_to_its_tree(self):
-        seen = self.repo.parent / 'token-seen'
-        result, receipt = self.coldverify('--publish-check', '--claim', 'Adds a value', GITHUB_ACTIONS='true', GITHUB_REPOSITORY='o/r',
-                                          GITHUB_TOKEN='publisher-token', FAKE_TOKEN_SEEN=str(seen))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(seen.read_text(), '')
-        create, finish = self.published()
-        self.assertEqual(create['args'], ['api', '--method', 'POST', '--input', '-', 'repos/o/r/check-runs'])
-        run = create['run']
-        self.assertEqual((run['name'], run['head_sha'], run['status'], run['external_id']),
-                         ('coldverify receipt', self.head, 'in_progress', receipt['tree']))
-        self.assertNotIn('conclusion', run)
-        self.assertEqual(run['output']['title'], f"PASS for tree {receipt['tree']}")
-        self.assertIn(f"Tree: `{receipt['tree']}`", run['output']['summary'])
-        self.assertEqual(json.loads(run['output']['text']), receipt)
-        self.assertEqual(finish['args'], ['api', '--method', 'PATCH', '--input', '-', 'repos/o/r/check-runs/9'])
-        self.assertEqual(finish['run'], {'status': 'completed', 'conclusion': 'success'})
-        self.assertEqual((create['token'], finish['token']), ('publisher-token', 'publisher-token'))
-        self.assertIn('Coldverify-Receipt: https://github.com/o/r/runs/9', result.stdout)
-        self.assertNotIn('receipt', receipt['checks'])
-
-    def test_a_long_claim_leaves_checks_and_repro_in_the_published_summary(self):
-        claim = 'Start of claim ' + 'x' * 80000 + ' end of claim'
-        result, receipt = self.coldverify('--publish-check', '--claim', claim, GITHUB_ACTIONS='true', GITHUB_REPOSITORY='o/r')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(receipt['claim'], claim)
-        create, _ = self.published()
-        summary = create['run']['output']['summary']
-        for shown in ('Start of claim', 'end of claim', '### Checks', '### Repro', 'tests/test_value.py::Check.test_value'):
-            with self.subTest(shown=shown):
-                self.assertGreaterEqual(summary.find(shown), 0)
-
-    def test_a_pull_request_receipt_is_published_on_the_pr_head_commit(self):
-        event = self.repo.parent / 'event.json'
-        body = f'## Claim\nAdds a value\n\n## Builder\nBuilder-Model: {criteria_shim.BUILDER}\n'
-        event.write_text(json.dumps({'pull_request': {'number': 7, 'body': body, 'head': {'sha': self.base}}}))
-        result, receipt = self.coldverify('--publish-check', GITHUB_ACTIONS='true', GITHUB_REPOSITORY='o/r', GITHUB_EVENT_NAME='pull_request',
-                                          GITHUB_EVENT_PATH=str(event), FAKE_GH_BODY=body)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        create, _ = self.published()
-        self.assertEqual((create['run']['head_sha'], create['run']['external_id']), (self.base, receipt['tree']))
-
-    def test_a_receipt_that_is_not_pass_is_published_as_a_failure(self):
-        result, receipt = self.coldverify('--publish-check', GITHUB_ACTIONS='true', GITHUB_REPOSITORY='o/r')
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        create, finish = self.published()
-        self.assertEqual((create['run']['output']['title'], finish['run']['conclusion']),
-                         (f"INCOMPLETE for tree {receipt['tree']}", 'failure'))
-
-    def test_a_pass_that_cannot_be_completed_is_marked_failed_and_incomplete(self):
-        result, receipt = self.coldverify('--publish-check', '--claim', 'Adds a value', GITHUB_ACTIONS='true',
-                                          GITHUB_REPOSITORY='o/r', FAKE_GH_PATCH_ERROR='HTTP 502: Bad Gateway')
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual([call['run'].get('conclusion') for call in self.published()], [None, 'success', 'failure'])
-        self.assertEqual(receipt['checks']['receipt'], ['INCOMPLETE', 'the receipt was not published as a check run: could not '
-                                                                      'complete check run https://github.com/o/r/runs/9: HTTP 502: Bad Gateway'])
-
-    def test_a_receipt_published_outside_github_actions_is_incomplete(self):
-        result, receipt = self.coldverify('--publish-check', '--claim', 'Adds a value')
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(receipt['checks']['receipt'], ['INCOMPLETE', 'the receipt was not published as a check run: '
-                                                                      'only a GitHub Actions job can publish a workflow receipt'])
+    def test_the_runner_refuses_workflow_receipt_publication(self):
+        for workflow in ('true', 'false'):
+            with self.subTest(workflow=workflow):
+                result = subprocess.run([sys.executable, str(self.tool / 'coldverify'), '--ci', '--publish-check'],
+                                        cwd=self.repo, env={**self.env, 'GITHUB_ACTIONS': workflow},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('use signed-receipt publish', result.stderr)
+                self.assertFalse((self.repo / '.cold/verify-receipt.json').exists())
         self.assertEqual(self.published(), [])
-
-    def test_a_receipt_that_cannot_be_published_is_incomplete(self):
-        result, receipt = self.coldverify('--publish-check', '--claim', 'Adds a value', GITHUB_ACTIONS='true',
-                                          GITHUB_REPOSITORY='o/r', FAKE_GH_API_ERROR='HTTP 403: Resource not accessible by integration')
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(receipt['checks']['receipt'], ['INCOMPLETE', 'the receipt was not published as a check run: '
-                                                                      'HTTP 403: Resource not accessible by integration'])
+        self.assertEqual(self.gh_calls('comment'), [])
 
     def test_a_failed_pull_request_lookup_is_incomplete_not_no_pull_request(self):
         error = 'HTTP 403: API rate limit exceeded (https://api.github.com/graphql)'
         result, receipt = self.coldverify('--claim', 'Ships it', FAKE_GH_VIEW_ERROR=error)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(self.last_line(result), 'COLDVERIFY INCOMPLETE: could not tell whether this branch has a PR, '
-                                                 f'so no receipt was posted: {error}; no criteria verifier chosen: the PR\'s '
+        self.assertEqual(self.last_line(result), 'COLDVERIFY INCOMPLETE: could not tell whether this branch has a PR: '
+                                                 f'{error}; no criteria verifier chosen: the PR\'s '
                                                  f'"Builder-Model:" lines could not be read to compare with --builder-model: {error}')
         self.assertIsNone(receipt['pull_request'])
         self.assertEqual(self.gh_calls('comment'), [])
@@ -1110,13 +1027,13 @@ os.execv(mounts['/verifier'], [mounts['/verifier']])
         return done, json.loads((self.repo / '.cold/verify-receipt.json').read_text())
 
     def test_builder_model_lines_that_match_the_runner_builders_let_the_verifier_run(self):
-        body = '## Claim\nAdds a value\n\n## Builder\nBuilder-Model: claude-opus-5-5\nbuilder-model: gpt-6-luna\n'
-        done, receipt = self.pull_request_run(body, 'claude-opus-5-5', 'GPT-6-Luna')
+        body = '## Claim\nAdds a value\n\n## Builder\nBuilder-Model: claude-opus-5-5\nbuilder-model: gemini-4-neon\n'
+        done, receipt = self.pull_request_run(body, 'claude-opus-5-5', 'Gemini-4-Neon')
         self.assertEqual(receipt['checks']['criteria'][0], 'PASS', done.stdout + done.stderr)
         self.assertEqual(receipt['claim'], 'Adds a value')
         (route,) = self.criteria_calls('cold')
         self.assertEqual(route['args'], ['model', 'get', 'auditor/verifier',
-                                         '--builder-model', 'claude-opus-5-5', '--builder-model', 'GPT-6-Luna'])
+                                         '--builder-model', 'claude-opus-5-5', '--builder-model', 'Gemini-4-Neon'])
 
     def test_the_receipt_records_the_builders_it_was_issued_for(self):
         _, receipt = self.pull_request_run('## Claim\nAdds a value\nBuilder-Model: Claude-Opus-5-5\nBuilder-Model: gpt-6-luna\n'
@@ -1443,6 +1360,48 @@ os.execv(mounts['/verifier'], [mounts['/verifier']])
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(receipt['checks']['flows'], ['FAIL', 'flows failed on head: feature'])
         self.assertEqual(receipt['flows']['flows'][0]['kind'], 'regression')
+
+    def test_a_flow_that_exits_0_while_its_output_reports_flow_failed_fails_the_run(self):
+        journey = '#!/bin/sh\necho \'[{"size": "desktop", "flow_failed": "TimeoutError()"}]\'\nexit 0\n'
+        head = self.commit_flow('journey', journey)
+        result, receipt = self.flows_run(head)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(receipt['result'], 'FAIL')
+        self.assertEqual(receipt['checks']['flows'], ['FAIL', 'flows failed on head: feature'])
+        [flow] = receipt['flows']['flows']
+        self.assertEqual((flow['head_exit'], flow['kind']), (1, 'regression'))
+        self.assertIn('flow_failed', flow['head_output'])
+
+    def test_only_a_flow_failed_record_with_a_value_counts_and_it_is_read_before_redaction(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / 'output.txt'
+            records = ('{"flow_failed": "TimeoutError()"}', '[{"size": "desktop", "flow_failed": "boom"}]',
+                       'starting\n[\n {\n  "size": "mobile",\n  "flow_failed": "TimeoutError()"\n }\n]\ndone',
+                       '{"result": {"steps": [{"flow_failed": 1}]}}', '{"flow\\u005ffailed": "boom"}',
+                       '{"ok": true} {"flow_failed": ["export"]}', '{"flow_failed": 1e-400}',
+                       '{"flow_failed": "boom", "id": ' + '7' * 5000 + '}')
+            not_records = ('flow_failed=0', 'flow_failed: none', 'checked flow_failed handling', '"flow_failed":',
+                           '{"flow_failed": null}', '{"flow_failed": false, "ok": true}', '{"flow_failed": 0}',
+                           '{"flow_failed": ""}', '{"flow_failed": [ ]}', '{"flow_failed": { }}',
+                           '{"message": "example: \'flow_failed\': true"}', "{'flow_failed': 'not JSON'}",
+                           '{"flow_failed": "cut off', '{' * 2000, '{"flow_failed": NaN}', '{"flow_failed": Infinity}',
+                           '{"flow_failed": 0.0}')
+            verdicts = {}
+            for output in records + not_records:
+                log.write_text(output + '\n', encoding='utf-8')
+                verdicts[output] = verify_flows.own_verdict(0, log)
+            self.assertEqual([output for output, code in verdicts.items() if code == 1], list(records))
+            log.write_text('{"flow_failed": "boom"}\n', encoding='utf-8')
+            self.assertEqual([verify_flows.own_verdict(code, log) for code in (1, 2, 125)], [1, 2, 125])
+
+    def test_run_flow_records_exit_1_for_an_exit_0_flow_with_a_flow_failed_record_it_read_before_redaction(self):
+        head_flow = '#!/bin/sh\necho \'{"flow_failed": "TimeoutError()"}\'\nexit 0\n'
+        self.commit_flow('journey', head_flow)
+        with mock.patch.object(verify_flows, 'redact', lambda text: text.replace('flow_failed', '[redacted]')):
+            code, output = verify_flows.run_flow(self.repo / '.fleet/flows/feature', self.repo, 'head',
+                                                 Path(self.enterContext(tempfile.TemporaryDirectory())),
+                                                 self.repo / '.cold/flows/feature/head')
+        self.assertEqual((code, output.strip()), (1, '{"[redacted]": "TimeoutError()"}'))
 
     def test_a_flow_that_cannot_run_is_incomplete_never_pass(self):
         for name, flow in {'exit 2': '#!/bin/sh\nexit 2\n', 'no interpreter': '#!/no/such/interpreter\n'}.items():
@@ -1879,15 +1838,26 @@ sys.exit(0)
                 self.assertFalse((self.repo / '.cold/verify-receipt.json').exists())
 
     def trusted(self, receipt, **changes):
-        return json.dumps({'app': {'id': 5687456, 'slug': 'coldboxciapp'}, 'name': 'coldverify receipt', 'status': 'completed',
-                           'conclusion': 'success', 'external_id': receipt['tree'], 'html_url': 'https://github.com/o/r/runs/5',
-                           'output': {'text': json.dumps(receipt)}, **changes})
+        checkout = receipt['commit']
+        target = signed.binding('o/r', 7, receipt['repro']['base'], checkout, receipt['tree'])
+        prior = {**receipt, 'pull_request': 7, 'builder_identity': criteria_shim.BUILDER,
+                 'run': {**receipt['run'], 'backend': 'coldbox', 'tree': receipt['tree']},
+                 'repro': {**receipt['repro'], 'backend': 'coldbox'}}
+        return json.dumps({'app': {'id': signed.APP_ID, 'slug': 'coldboxciapp'}, 'name': signed.CHECK_NAME,
+                           'status': 'completed', 'head_sha': checkout, 'conclusion': 'success',
+                           'external_id': receipt['tree'], 'html_url': 'https://github.com/o/r/runs/5',
+                           'output': {'text': self.receipt_key.envelope(prior, target)}, **changes})
 
     def first_run(self, expected_exit=0, **env):
         (self.tool / 'COMMIT').write_text('c' * 40)
         self.suite_runs = self.repo.parent / 'suite-runs'
+        self.cache_body = self.repo.parent / 'cache-body'
+        self.cache_body.write_text(f'## Claim\nAdds a value\n\n## Builder\nBuilder-Model: {criteria_shim.BUILDER}')
+        self.receipt_key = ReceiptKey(self.repo.parent)
         self.reuse_env = {'FAKE_GH_RUNS_FILE': str(self.repo.parent / 'runs.json'), 'FAKE_TIMES': str(self.suite_runs),
-                          'COLDBOX_GUEST': '0', **env}
+                          'COLDBOX_GUEST': '0', 'GITHUB_REPOSITORY': 'o/r',
+                          'FAKE_GH_CACHE_BODY_PATH': str(self.cache_body),
+                          'COLD_VERIFY_ALLOWED_SIGNERS': str(self.receipt_key.allowed), **env}
         result, prior = self.coldverify('--claim', 'Adds a value', **self.reuse_env)
         self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
         return prior
@@ -1895,6 +1865,7 @@ sys.exit(0)
     def rerun(self, runs, *args, claim='Adds a value', **env):
         Path(self.reuse_env['FAKE_GH_RUNS_FILE']).write_text(runs)
         before = self.suite_runs.read_text()
+        self.cache_body.write_text(f'## Claim\n{claim}\n\n## Builder\nBuilder-Model: {criteria_shim.BUILDER}')
         result, receipt = self.coldverify('--claim', claim, *args, **{**self.reuse_env, **env})
         return result, receipt, self.suite_runs.read_text() != before
 
@@ -1916,7 +1887,7 @@ sys.exit(0)
         self.assertFalse(ran, 'the suite ran although a matching receipt was reused')
         self.assertEqual(receipt['checks']['tests'],
                          ['PASS', 'reused from https://github.com/o/r/runs/5: 3 tests ran fresh and passed'])
-        self.assertEqual(receipt['run'], {**prior['run'], 'reason': receipt['checks']['tests'][1],
+        self.assertEqual(receipt['run'], {**prior['run'], 'backend': 'coldbox', 'tree': prior['tree'], 'reason': receipt['checks']['tests'][1],
                                           'reused_from': 'https://github.com/o/r/runs/5'})
         self.assertEqual(receipt['fingerprint'], prior['fingerprint'])
         self.assertIn('reused from https://github.com/o/r/runs/5', (self.repo / '.cold/verify-receipt.md').read_text())

@@ -24,6 +24,7 @@ import codex_sandbox
 import verify_context
 import verify_criteria
 import verify_receipt
+from receipt_fixture import ReceiptKey, signed
 
 FAKE_GH = '''#!/usr/bin/env python3
 import json, os, sys
@@ -37,6 +38,14 @@ if path.endswith('/check-runs'):
 elif path.endswith('/comments'):
     for comment in json.loads(os.environ['FAKE_COMMENTS']):
         print(json.dumps(comment))
+elif '/actions/runs?' in path:
+    pages = os.environ['FAKE_RUNS'].splitlines()
+    if '--paginate' in args:
+        for page in pages:
+            for run in json.loads(page)['workflow_runs']:
+                print(json.dumps(run))
+    else:
+        print(*pages[:1])
 elif '/pulls/' in path:
     print(os.environ['FAKE_PULL'])
 elif args[:2] == ['pr', 'view']:
@@ -46,6 +55,8 @@ else:
 '''
 VALUE_TEST = 'import unittest\n\n\nclass Check(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(1, 1)\n'
 PROOF = 'tests/test_value.py::Check.test_value'
+HEAD_RUN = '2026-12-28T21:04:04Z'
+AFTER_HEAD = '2026-12-28T21:04:05.000Z'
 
 ALLOWED = 'tests/test_access.py::Check.test_allowed'
 DENIED = 'tests/test_access.py::Check.test_denied'
@@ -98,14 +109,25 @@ class CriteriaCheck(unittest.TestCase):
         self.link_builder('builder', criteria_shim.BUILDER)
         self.body = f'## Claim\nSets the value to 1\n\n## Notes\nBuilder-Model: {criteria_shim.BUILDER}\n'
 
-    def link_builder(self, thread, *models, repository='o/r', number=7, host='github.com', other_number=None):
-        link = {'host': host, 'repository': repository, 'number': number, 'source': 'agent'}
+    def link_builder(self, thread, *models, repository='o/r', number=7, host='github.com', other_number=None,
+                     source='agent', created='2026-12-28T20:00:00.000Z'):
+        link = {'host': host, 'repository': repository, 'number': number, 'source': source}
+        if source is None:
+            del link['source']
         links = [link] if other_number is None else [{**link, 'number': other_number}, link]
         with contextlib.closing(sqlite3.connect(self.state)) as db, db:
             db.execute('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)',
-                       (thread, json.dumps({'pullRequests': links})))
+                       (thread, json.dumps({'pullRequests': links, 'createdAt': created})))
             db.executemany('INSERT INTO orchestration_v2_projection_runs VALUES (?, ?)',
                            [(thread, json.dumps({'modelSelection': {'model': model}})) for model in models])
+
+    def head_runs(self, **changes):
+        return json.dumps({'workflow_runs': [{'head_sha': self.head, 'created_at': HEAD_RUN,
+                                              'repository': {'full_name': 'o/r'}, **changes}]})
+
+    def run_queries(self):
+        calls = [json.loads(line)['args'] for line in self.log.read_text().splitlines()]
+        return [args for args in calls if '/actions/runs' in args[-1]]
 
     def pull(self, body):
         return {'head': {'sha': self.head}, 'base': {'sha': self.base, 'repo': {'full_name': 'o/r'}}, 'body': body}
@@ -320,6 +342,101 @@ class CriteriaCheck(unittest.TestCase):
         self.assertIn('conflicting T3 builder models', last)
         self.assertNoModelCall()
 
+    def test_a_dismissed_thread_started_after_the_head_does_not_block_the_builder(self):
+        self.link_builder('observer', 'gpt-6.1-terra', source='stack-dismissed', created=AFTER_HEAD)
+        code, last = self.check_snapshot(FAKE_RUNS=self.head_runs())
+        self.assertEqual(code, 0, last)
+        self.assertEqual(last, 'COLDVERIFY CRITERIA PASS: 1 acceptance criteria, each covered by a proof test')
+        self.assertEqual(self.run_queries(), [['api', '--paginate', '--jq', '.workflow_runs[]',
+                                               f'repos/o/r/actions/runs?head_sha={self.head}&per_page=100']])
+        with mock.patch.dict(os.environ, {**self.env, 'FAKE_RUNS': self.head_runs()}, clear=True):
+            attested = verify_receipt.attested_criteria(
+                self.repo, repository='o/r', number=7, base=self.base, head=self.head, claim='Sets the value to 1',
+                observed_tests=[{'name': PROOF, 'base_exit': 1, 'head_exit': 0, 'kind': 'proof'}])
+        self.assertEqual(attested['builder_identity'], criteria_shim.BUILDER)
+        self.assertEqual(self.routed_builders(), [[criteria_shim.BUILDER]] * 2)
+
+    def test_a_newer_run_listed_first_does_not_hide_an_earlier_run_for_the_head(self):
+        self.link_builder('observer', 'gpt-6.1-terra', source='stack-dismissed', created=AFTER_HEAD)
+        newer, earlier = self.head_runs(created_at='2026-12-28T21:05:00Z'), self.head_runs()
+        one_page = json.dumps({'workflow_runs': [json.loads(page)['workflow_runs'][0] for page in (newer, earlier)]})
+        for name, runs in {'same page': one_page, 'next page': f'{newer}\n{earlier}'}.items():
+            with self.subTest(name):
+                code, last = self.check_snapshot(FAKE_RUNS=runs)
+                self.assertEqual(code, 0, last)
+        self.assertEqual(self.routed_builders(), [[criteria_shim.BUILDER]] * 2)
+
+    def test_a_dismissed_link_alone_is_not_a_builder(self):
+        with contextlib.closing(sqlite3.connect(self.state)) as db, db:
+            db.execute('DELETE FROM orchestration_v2_projection_threads')
+        self.link_builder('dismissed', criteria_shim.BUILDER, source='stack-dismissed', created=AFTER_HEAD)
+        code, last = self.check_snapshot(FAKE_RUNS=self.head_runs())
+        self.assertEqual(code, 2, last)
+        self.assertIn('no T3 builder model', last)
+        self.assertEqual(self.run_queries(), [])
+        self.assertNoModelCall()
+
+    def test_a_dismissed_thread_without_proof_it_started_after_the_head_still_blocks(self):
+        proof, terra = self.head_runs(), ['gpt-6.1-terra']
+        cases = {
+            'before the head': (['2026-12-28T21:04:03.999Z'], terra, proof),
+            'same second as the head': (['2026-12-28T21:04:04.999Z'], terra, proof),
+            'one of two before the head': ([AFTER_HEAD, '2026-12-28T21:04:03.999Z'], terra, proof),
+            'no thread time': ([None], terra, proof),
+            'thread time not text': ([1798491845000], terra, proof),
+            'thread time without a zone': (['2026-12-28T21:04:05'], terra, proof),
+            'impossible thread time': (['2026-12-32T21:04:05Z'], terra, proof),
+            'no run model and before the head': (['2026-12-28T21:04:03.999Z'], [], proof),
+            'GitHub gives no JSON': ([AFTER_HEAD], terra, ''),
+            'no runs': ([AFTER_HEAD], terra, '{"workflow_runs": []}'),
+            'unexpected reply': ([AFTER_HEAD], terra, '[]'),
+            'run for another head': ([AFTER_HEAD], terra, self.head_runs(head_sha=self.base)),
+            'run in another repository': ([AFTER_HEAD], terra, self.head_runs(repository={'full_name': 'other/r'})),
+            'no run time': ([AFTER_HEAD], terra, self.head_runs(created_at=None)),
+            'malformed run time': ([AFTER_HEAD], terra, self.head_runs(created_at='yesterday')),
+            'only a run after the thread': ([AFTER_HEAD], terra, self.head_runs(created_at='2026-12-28T21:05:00Z')),
+            'next page unreadable': ([AFTER_HEAD], terra, f'{proof}\nnot JSON'),
+            'next page for another head': ([AFTER_HEAD], terra, f'{proof}\n{self.head_runs(head_sha=self.base)}'),
+            'next page without a run time': ([AFTER_HEAD], terra, f'{proof}\n{self.head_runs(created_at=None)}'),
+        }
+        for name, (times, models, runs) in cases.items():
+            with self.subTest(name):
+                with contextlib.closing(sqlite3.connect(self.state)) as db, db:
+                    db.execute("DELETE FROM orchestration_v2_projection_threads WHERE thread_id != 'builder'")
+                for index, created in enumerate(times):
+                    self.link_builder(f'{name} {index}', *models, source='stack-dismissed', created=created)
+                code, last = self.check_snapshot(FAKE_RUNS=runs)
+                self.assertEqual(code, 2, last)
+                self.assertIn('T3 builder model', last)
+                self.assertNoModelCall()
+
+    def test_a_dismissed_thread_started_after_the_head_still_needs_valid_models(self):
+        cases = {'no run': [], 'missing': [None], 'empty': [''], 'number': [7], 'object': [{'id': 'gpt-6.1-terra'}],
+                 'malformed': ['gpt 6.1 terra'], 'valid and missing': ['gpt-6.1-terra', None],
+                 'builder and missing': [criteria_shim.BUILDER, None]}
+        for name, models in cases.items():
+            with self.subTest(name):
+                with contextlib.closing(sqlite3.connect(self.state)) as db, db:
+                    db.execute("DELETE FROM orchestration_v2_projection_threads WHERE thread_id != 'builder'")
+                self.link_builder(f'observer {name}', *models, source='stack-dismissed', created=AFTER_HEAD)
+                code, last = self.check_snapshot(FAKE_RUNS=self.head_runs())
+                self.assertEqual(code, 2, last)
+                self.assertIn('no T3 builder model', last)
+                self.assertEqual(self.run_queries(), [])
+                self.assertNoModelCall()
+
+    def test_an_active_link_conflicts_whatever_its_source_or_start_time(self):
+        for source in (None, 'stack', 'unknown'):
+            with self.subTest(source=source):
+                with contextlib.closing(sqlite3.connect(self.state)) as db, db:
+                    db.execute("DELETE FROM orchestration_v2_projection_threads WHERE thread_id != 'builder'")
+                self.link_builder(f'other {source}', 'gpt-6.1-terra', source=source, created=AFTER_HEAD)
+                code, last = self.check_snapshot(FAKE_RUNS=self.head_runs())
+                self.assertEqual(code, 2, last)
+                self.assertIn('conflicting T3 builder models', last)
+                self.assertEqual(self.run_queries(), [])
+                self.assertNoModelCall()
+
     def test_agreeing_linked_models_route_once(self):
         self.link_builder('other', criteria_shim.BUILDER.upper(), 'gpt-6.1-terra', number=8)
         self.link_builder('also-builds', criteria_shim.BUILDER.upper(), other_number=8)
@@ -457,7 +574,7 @@ class CriteriaCheck(unittest.TestCase):
         self.assertIn('acceptance criteria no proof test covers: C1', last)
 
     def test_a_verifier_answer_with_an_overlong_criterion_is_incomplete(self):
-        done, last = self.check(SHIM_CRITERIA=json.dumps([['x' * 501, '::']]))
+        done, last = self.check(SHIM_CRITERIA=json.dumps([['x' * 501, ':' ':']]))
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
         self.assertIn('malformed criterion', last)
 
@@ -515,7 +632,7 @@ class CriteriaCheck(unittest.TestCase):
         digest = hashlib.sha256(manifest.encode()).hexdigest()
 
         def side(name, commit, tests, passed, **extra):
-            return {'schema': 'coldbox.receipt/v1', 'id': name, 'mode': 'local', 'sha': commit, 'host': 'build-host',
+            return {'schema': 'coldbox.receipt/v1', 'id': name, 'mode': 'local', 'sha': commit, 'repo': 'o/r', 'host': 'build-host',
                     'exit': int(not passed), 'vm': {'name': name, 'destroyed': True},
                     'suite_observation': {'schema': 'coldbox.suite-observation/v1', 'result': 'PASS' if passed else 'FAIL',
                                           'commit': commit, 'tree': self.tree(commit),
@@ -538,10 +655,16 @@ class CriteriaCheck(unittest.TestCase):
         return done.returncode, payload, json.loads(payload['output']['text'])
 
     def required(self, payload, body=None):
-        published = {**payload, 'app': {'id': verify_receipt.COLDBOX_APP_ID, 'slug': 'coldbox'},
-                     'html_url': 'https://github.com/o/r/runs/9'}
+        receipt = json.loads(payload['output']['text'])
+        if not hasattr(self, 'receipt_key'):
+            self.receipt_key = ReceiptKey(self.repo.parent)
+        key = self.receipt_key
+        target = signed.binding('o/r', 7, self.base, self.head, self.tree(self.head))
+        envelope = key.envelope({**receipt, 'builder_identity': criteria_shim.BUILDER}, target)
+        published = {**payload, 'name': signed.CHECK_NAME, 'output': {'text': envelope},
+                     'app': {'id': signed.APP_ID, 'slug': 'coldbox'}, 'html_url': 'https://github.com/o/r/runs/9'}
         pull = {'number': 7, 'body': self.host_body() if body is None else body, 'baseRefOid': self.base, 'headRefOid': self.head}
-        with mock.patch.dict(os.environ, self.env, clear=True), \
+        with mock.patch.dict(os.environ, {**self.env, 'COLD_VERIFY_ALLOWED_SIGNERS': str(key.allowed)}, clear=True), \
                 mock.patch.object(verify_receipt, 'live_pull', return_value=pull), \
                 mock.patch.object(verify_receipt, 'published_runs', return_value=[published]):
             return verify_receipt.require(self.repo)
@@ -611,7 +734,7 @@ class CriteriaCheck(unittest.TestCase):
                                                                         'Setup.test_value'))
         done = self.host('--manifest', body=self.host_body(claim))
         self.assertEqual(done.returncode, 0, done.stderr)
-        proofs = {row['name'].split('::')[-1].replace('Check.', ''): row['argv'] for row in json.loads(done.stdout)['proof']}
+        proofs = {row['name'].split(':' ':')[-1].replace('Check.', ''): row['argv'] for row in json.loads(done.stdout)['proof']}
         self.assertEqual([bool(argv[-1]) for argv in proofs.values()], [True, False, False, False])
         exits = dict(zip(proofs, zip(self.run_cases(self.base, proofs.values()), self.run_cases(self.head, proofs.values()))))
         self.assertEqual(exits, {'test_value': (1, 0), 'test_new': (3, 0), 'test_old': (0, 0), 'Setup.test_value': (2, 0)})
@@ -722,6 +845,39 @@ class CriteriaCheck(unittest.TestCase):
                           f'head VM cbx-head: {PROOF}', 'head VM cbx-head: tests/test_value.py'])
         self.assertEqual(receipt['criteria_verifier']['model'], 'gpt-6.1-terra')
         self.assertEqual(self.required(payload)[0], 'PASS')
+
+    def test_signed_host_command_authenticates_paired_observations_for_the_current_repo(self):
+        key = ReceiptKey(self.repo.parent)
+        manifest = self.host('--manifest')
+        self.assertEqual(manifest.returncode, 0, manifest.stderr)
+        flags = ('--sign-key', str(key.key), '--signer', key.signer)
+        pair = self.host_pair(manifest.stdout)
+        signed_run = self.host(*flags, stdin=pair)
+        self.assertEqual(signed_run.returncode, 0, signed_run.stderr)
+        target = signed.binding('o/r', 7, self.base, self.head, self.tree(self.head))
+        evidence = signed.verify(signed_run.stdout, target, key.allowed, self.repo)
+        self.assertEqual((evidence['result'], evidence['builder_identity']), ('PASS', criteria_shim.BUILDER))
+        self.assertNotIn(str(key.key), signed_run.stdout + signed_run.stderr)
+        self.assertNotIn(str(key.key), manifest.stdout)
+
+        for untrusted in ('{"result":"PASS"}', pair.replace('"repo": "o/r"', '"repo": "other/repo"')):
+            with self.subTest(evidence=untrusted[:40]):
+                rejected = self.host(*flags, stdin=untrusted)
+                self.assertEqual((rejected.returncode, rejected.stdout), (2, ''))
+                self.assertIn('bound pair of Coldbox host observations', rejected.stderr)
+
+    def test_guest_report_cannot_override_the_host_observed_verdict(self):
+        key = ReceiptKey(self.repo.parent)
+        manifest = self.host('--manifest')
+        self.assertEqual(manifest.returncode, 0, manifest.stderr)
+        observations = json.loads(self.host_pair(manifest.stdout, {PROOF: (1, 1), 'tests/test_value.py': (0, 0)}))
+        observations['repro'] = {'result': 'PASS', 'tests': [{'name': PROOF, 'kind': 'proof',
+                                                               'base_exit': 1, 'head_exit': 0}]}
+        result = self.host('--sign-key', str(key.key), '--signer', key.signer, stdin=json.dumps(observations))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        target = signed.binding('o/r', 7, self.base, self.head, self.tree(self.head))
+        evidence = signed.verify(result.stdout, target, key.allowed, self.repo)
+        self.assertEqual((evidence['result'], evidence['repro']['tests'][0]['head_exit']), ('FAIL', 1))
 
     def test_an_unrelated_test_that_goes_one_to_zero_is_incomplete(self):
         code, payload, receipt = self.host_check(SHIM_CRITERIA='[["unrelated criterion", "unrelated_test"]]')

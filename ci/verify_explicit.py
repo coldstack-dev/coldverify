@@ -15,6 +15,7 @@ from pathlib import Path
 import verify_backend
 import verify_flows
 import verify_receipt
+from signed_receipt import read_json
 import verify_repro
 import verify_trace
 from verify_context import coldbox_guest, host_name
@@ -265,7 +266,7 @@ def block_problems(root, checkout):
             if verify_receipt.distrust(check):
                 continue
             try:
-                number = json.loads(check['output']['text']).get('pull_request')
+                number = read_json(check['output']['text']).get('pull_request')
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue
             if type(number) is int:

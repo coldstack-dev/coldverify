@@ -44,12 +44,13 @@
     },
     {
       "file": "README.md",
-      "line": 176,
+      "line": 293,
       "argv": [
         "python3",
         "-m",
         "pip",
         "install",
+        "--no-compile",
         "-r",
         "requirements.txt"
       ]
@@ -74,17 +75,42 @@
       "reason": "attrs 26.1.0 declares License-Expression MIT and ships its MIT LICENSE file; it comes in through jsonschema, which only the tests use."
     },
     {
-      "scope": "history",
-      "kind": "ipv6",
-      "path": "ci/verify_criteria.py",
-      "fingerprint": "71546855d6279ef7",
-      "classification": "false-positive",
-      "source_sha256": "4b398cd0f2866fb78d72399919c702bb5f5d523eb1fc3206fe8f924b9fbb4251",
-      "line": 194,
-      "reason": "Test-name separator string, not an address."
+      "scope": "verification",
+      "kind": "dependency-license-review",
+      "path": "@dependency/iniconfig",
+      "fingerprint": "5d4140322e8f5f1c",
+      "reason": "iniconfig 2.3.1 declares License-Expression MIT and ships its MIT LICENSE file; it comes in through pytest."
     },
     {
-      "scope": "tree",
+      "scope": "verification",
+      "kind": "dependency-license-review",
+      "path": "@dependency/packaging",
+      "fingerprint": "347ab0aa2f8ed649",
+      "reason": "packaging 26.4 declares License-Expression Apache-2.0 OR BSD-2-Clause and ships both license files; its packaging/licenses modules list SPDX identifiers plus a parser adapted from Hatch with an embedded MIT license notice. It comes in through pytest."
+    },
+    {
+      "scope": "verification",
+      "kind": "dependency-license-review",
+      "path": "@dependency/pluggy",
+      "fingerprint": "46d5012ed5a7eb2b",
+      "reason": "pluggy 1.7.0 declares License MIT and ships its MIT LICENSE file; it comes in through pytest."
+    },
+    {
+      "scope": "verification",
+      "kind": "dependency-license-review",
+      "path": "@dependency/Pygments",
+      "fingerprint": "b1ed1d7e6339e478",
+      "reason": "Pygments 2.21.1 declares License-Expression BSD-2-Clause and ships its LICENSE file; it comes in through pytest."
+    },
+    {
+      "scope": "verification",
+      "kind": "dependency-license-review",
+      "path": "@dependency/pytest",
+      "fingerprint": "202edb6bd9c6df0b",
+      "reason": "pytest 9.0.3 declares License-Expression MIT and ships its MIT LICENSE file; the tests and requirements.txt use it."
+    },
+    {
+      "scope": "history",
       "kind": "ipv6",
       "path": "ci/verify_criteria.py",
       "fingerprint": "71546855d6279ef7",
@@ -104,27 +130,7 @@
       "reason": "Test-name separator string, not an address."
     },
     {
-      "scope": "tree",
-      "kind": "ipv6",
-      "path": "ci/verify_receipt.py",
-      "fingerprint": "71546855d6279ef7",
-      "classification": "false-positive",
-      "source_sha256": "3b3694d0f26aaf7ed8e2179290c1b029de6fba30ccbd15bb1a4c35d18ae915d6",
-      "line": 852,
-      "reason": "Test-name separator string, not an address."
-    },
-    {
       "scope": "history",
-      "kind": "ipv6",
-      "path": "tests/criteria_shim.py",
-      "fingerprint": "71546855d6279ef7",
-      "classification": "false-positive",
-      "source_sha256": "18bd8e4850f95337c8d466b61fd2395f34d9748296c7564ab107298fcfce8a13",
-      "line": 32,
-      "reason": "Test-name separator string, not an address."
-    },
-    {
-      "scope": "tree",
       "kind": "ipv6",
       "path": "tests/criteria_shim.py",
       "fingerprint": "71546855d6279ef7",
@@ -144,27 +150,7 @@
       "reason": "Test-name separator string, not an address."
     },
     {
-      "scope": "tree",
-      "kind": "ipv6",
-      "path": "tests/test_criteria_check.py",
-      "fingerprint": "71546855d6279ef7",
-      "classification": "false-positive",
-      "source_sha256": "1ab40323bf21a3f17828a9d8b167e39ea2f5fe0e2e839300ecf441c04cf92a7f",
-      "line": 279,
-      "reason": "Test-name separator string, not an address."
-    },
-    {
       "scope": "history",
-      "kind": "email",
-      "path": "tests/test_evidence_export.py",
-      "fingerprint": "3de132cd98be7bf2",
-      "classification": "false-positive",
-      "source_sha256": "6bf8109727fc60850699c2174a327a385c764f6aef64408800428ef5d29741cb",
-      "line": 56,
-      "reason": "GitHub SSH remote user in a URL, not a person."
-    },
-    {
-      "scope": "tree",
       "kind": "email",
       "path": "tests/test_evidence_export.py",
       "fingerprint": "3de132cd98be7bf2",
@@ -264,16 +250,6 @@
       "reason": "RFC 5737 documentation address in a test fixture."
     },
     {
-      "scope": "tree",
-      "kind": "ipv4",
-      "path": "tests/test_verify_fastlane.py",
-      "fingerprint": "37fcff24bf62035b",
-      "classification": "false-positive",
-      "source_sha256": "e4e893b22e5b94b4f5871cbfccae45027f7f7dc3442151c969bcf5234bd400a0",
-      "line": 344,
-      "reason": "RFC 5737 documentation address in a test fixture."
-    },
-    {
       "scope": "history",
       "kind": "email",
       "path": "tests/test_verify_repro_pytest_functions_2.py",
@@ -352,26 +328,6 @@
       "source_sha256": "6321ae031d13c4903cfaa1dbd2129c6f16396532bbadd116bccdd36cf48a68e9",
       "line": 18,
       "reason": "Python decorator text, not an address."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "ci/linux-verify.py",
-      "line": 297,
-      "fingerprint": "b1cbc5f347543a03",
-      "source_sha256": "ca61d1c3d94c979bb6f43e2a770327138fe5cd983a86708ca591c8321e756fc6",
-      "classification": "false-positive",
-      "reason": "GitHub Actions runner home used for a guest cache check."
-    },
-    {
-      "scope": "tree",
-      "kind": "ipv6",
-      "path": "ci/verify_criteria.py",
-      "line": 305,
-      "fingerprint": "71546855d6279ef7",
-      "source_sha256": "f3dabd18d7310d79ce0886ef14b7b3a3c623ef214df4f2dd55a9d21b75bc428d",
-      "classification": "false-positive",
-      "reason": "Delimiter between a proof test path and name."
     },
     {
       "scope": "tree",
@@ -396,112 +352,12 @@
     {
       "scope": "tree",
       "kind": "ipv6",
-      "path": "ci/verify_receipt.py",
-      "line": 1018,
-      "fingerprint": "71546855d6279ef7",
-      "source_sha256": "c0ca09887745fbb0afaf6a8633317a846c1142a520826155cc316eae7ddda098",
-      "classification": "false-positive",
-      "reason": "Delimiter between a proof test path and name."
-    },
-    {
-      "scope": "tree",
-      "kind": "ipv6",
-      "path": "ci/verify_repro.py",
-      "line": 689,
-      "fingerprint": "bac182c2a7d2a65e",
-      "source_sha256": "2d44470f601a1273b70fd55dadf63fa5621bf8755a166f764eb80f1e9b5def4c",
-      "classification": "false-positive",
-      "reason": "Python slice syntax that pairs text with line endings."
-    },
-    {
-      "scope": "tree",
-      "kind": "ipv6",
-      "path": "ci/verify_repro.py",
-      "line": 689,
-      "fingerprint": "a7e2023a4d4bdd47",
-      "source_sha256": "2d44470f601a1273b70fd55dadf63fa5621bf8755a166f764eb80f1e9b5def4c",
-      "classification": "false-positive",
-      "reason": "Python slice syntax that pairs text with line endings."
-    },
-    {
-      "scope": "tree",
-      "kind": "ipv6",
       "path": "tests/criteria_shim.py",
       "line": 33,
       "fingerprint": "71546855d6279ef7",
       "source_sha256": "e138e98292db56b2b2268967816c59fdcfdef1599def0492b81ed6faeeb3b603",
       "classification": "false-positive",
       "reason": "Synthetic proof test delimiter."
-    },
-    {
-      "scope": "tree",
-      "kind": "ipv6",
-      "path": "tests/test_criteria_check.py",
-      "line": 376,
-      "fingerprint": "71546855d6279ef7",
-      "source_sha256": "2c5fbabb86d25c033c45ebf34f390c7f80367df8f77e678678f52d80504904ed",
-      "classification": "false-positive",
-      "reason": "Synthetic proof test delimiter."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_npm_content_cache.py",
-      "line": 48,
-      "fingerprint": "b1cbc5f347543a03",
-      "source_sha256": "ce21a641eb7175404468e96ced1972b906a1a01a821a823f4f43dadb92d1606f",
-      "classification": "false-positive",
-      "reason": "Synthetic GitHub Actions runner home used by the cache fixtures."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_npm_content_cache.py",
-      "line": 50,
-      "fingerprint": "b1cbc5f347543a03",
-      "source_sha256": "ce21a641eb7175404468e96ced1972b906a1a01a821a823f4f43dadb92d1606f",
-      "classification": "false-positive",
-      "reason": "Synthetic GitHub Actions runner home used by the cache fixtures."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_npm_content_cache.py",
-      "line": 217,
-      "fingerprint": "b1cbc5f347543a03",
-      "source_sha256": "ce21a641eb7175404468e96ced1972b906a1a01a821a823f4f43dadb92d1606f",
-      "classification": "false-positive",
-      "reason": "Synthetic GitHub Actions runner home used by the cache fixtures."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_npm_content_cache.py",
-      "line": 218,
-      "fingerprint": "b1cbc5f347543a03",
-      "source_sha256": "ce21a641eb7175404468e96ced1972b906a1a01a821a823f4f43dadb92d1606f",
-      "classification": "false-positive",
-      "reason": "Synthetic GitHub Actions runner home used by the cache fixtures."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_npm_content_cache.py",
-      "line": 220,
-      "fingerprint": "b1cbc5f347543a03",
-      "source_sha256": "ce21a641eb7175404468e96ced1972b906a1a01a821a823f4f43dadb92d1606f",
-      "classification": "false-positive",
-      "reason": "Synthetic GitHub Actions runner home used by the cache fixtures."
-    },
-    {
-      "scope": "tree",
-      "kind": "ipv4",
-      "path": "tests/test_verify_fastlane.py",
-      "line": 344,
-      "fingerprint": "37fcff24bf62035b",
-      "source_sha256": "761ce8a76fabf8dc3752bb20b99a428759404785cc36a43477957d5ba764c89e",
-      "classification": "false-positive",
-      "reason": "Documentation address from TEST-NET-1 used as synthetic private data in the test."
     },
     {
       "scope": "history",

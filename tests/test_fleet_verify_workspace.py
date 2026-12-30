@@ -1,3 +1,4 @@
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -6,6 +7,9 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+_RUN_TESTS_SPEC = importlib.util.spec_from_file_location('coldverify_run_tests', ROOT / 'scripts/run_tests.py')
+_RUN_TESTS = importlib.util.module_from_spec(_RUN_TESTS_SPEC)
+_RUN_TESTS_SPEC.loader.exec_module(_RUN_TESTS)
 SSH_SHIM = r'''#!/usr/bin/env bash
 set -eu
 command=$2
@@ -26,8 +30,12 @@ def git(directory, *args):
                           text=True, capture_output=True)
 
 
-def run_coldverify(*args, **kwargs):
-    env = {**(kwargs.pop('env', None) or os.environ), 'COLD_VERIFY_HOST': 'runner-a'}
+def run_coldverify(*args, native=False, **kwargs):
+    build_env = getattr(_RUN_TESTS, 'coldverify_env', None)
+    if build_env is None:
+        env = {**(kwargs.pop('env', None) or os.environ), 'COLD_VERIFY_HOST': 'runner-a'}
+    else:
+        env = build_env(kwargs.pop('env', None), native=native)
     return subprocess.run([sys.executable, str(ROOT / 'coldverify'), *args], env=env, **kwargs)
 
 

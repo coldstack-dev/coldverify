@@ -7,7 +7,8 @@ Tests marked with a true `run_alone` attribute (wall-clock checks) run one at
 a time after the rest. Fails if any test fails, or if a discovered test neither ran nor was
 skipped (SkipTest at import, in setUpModule or in setUpClass). Prints the output of
 failing tests, the slowest tests, each skip reason with its count, and one
-unittest-style total.
+unittest-style total. In CI with PYTHONDONTWRITEBYTECODE set, it first compiles
+ci/*.py and tests/*.py once, because every test process would compile them again.
 """
 import argparse
 from collections import Counter
@@ -15,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import py_compile
 import subprocess
 import sys
 import tempfile
@@ -45,6 +47,16 @@ with open(sys.argv[2], 'w') as out:
 '''
 
 
+def coldverify_env(env=None, *, native=False):
+    values = dict(os.environ if env is None else env)
+    if native:
+        values.pop('COLD_VERIFY_HOST', None)
+        values['COLD_VERIFY_BACKEND'] = 'local'
+    else:
+        values['COLD_VERIFY_HOST'] = 'runner-a'
+    return values
+
+
 def flatten(suite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):
@@ -53,6 +65,25 @@ def flatten(suite):
             raise SystemExit(f'cannot load {item.id()}:\n{item._exception}')
         else:
             yield item
+
+
+def compile_modules():
+    if os.environ.get('CI') != 'true' or not sys.dont_write_bytecode or sys.pycache_prefix:
+        return
+    for folder in (TESTS.parent / 'ci', TESTS):
+        if folder.is_symlink():
+            continue
+        try:
+            (folder / '__pycache__').mkdir()
+        except OSError:
+            continue
+        for path in folder.glob('*.py'):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                py_compile.compile(str(path), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+            except (OSError, py_compile.PyCompileError):
+                continue
 
 
 def run_test(test):
@@ -73,6 +104,7 @@ def main():
     jobs = parser.parse_args().jobs
     if jobs < 1:
         parser.error('--jobs must be at least 1')
+    compile_modules()
     sys.path.insert(0, str(TESTS))
     found = list(flatten(unittest.defaultTestLoader.discover(str(TESTS), pattern='test*.py', top_level_dir=str(TESTS))))
     module_skips = [item for item in found if type(item).__name__ == 'ModuleSkipped']

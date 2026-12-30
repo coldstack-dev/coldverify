@@ -20,6 +20,15 @@ SPEC = re.compile(r'local|coldbox(?:-api)?|ssh:[A-Za-z0-9][A-Za-z0-9._@-]*|conta
 SSH = ['ssh', '-o', 'BatchMode=yes']
 POLL_SECONDS = 15
 POLL_LIMIT = 7200
+STORAGE_REFUSAL = (r'storage pool \S+ has -?\d+ GiB free after [1-9]\d* worker disk commitment\(s\), below one [^\n;]*; '
+                   r'(?:run coldbox reap, or reinstall with a larger COLDBOX_POOL_SIZE|wait for the \d+ VM\(s\) still starting, [^\n]*)')
+REFUSAL = (r'coldbox: (?:the host is at its job VM ceiling; try again when a job finishes'
+           r'|the host has no room for another job VM; try again later'
+           r'|[1-9]\d* ad-hoc VM\(s\) already running, the limit in /etc/coldbox/vm-max; coldbox vm down one first'
+           rf'|{STORAGE_REFUSAL})\n')
+REFUSAL_DETAIL = (r'(?:coldbox: (?:least-load ranking: |no room for a job VM: (?:ceiling|memory|load) \()'
+                  r'|\{"schema": "coldbox\.storage-refusal/v1", )[^\n]*\n')
+NO_ROOM = re.compile(f'(?:{REFUSAL_DETAIL}|{REFUSAL})*{REFUSAL}')
 EXEC_INTERFACE = 'cold.exec/v0'
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 REMOTE_EXEC = ('import shlex, subprocess, sys; sys.exit(subprocess.call([*sys.argv[1:-2], shlex.join(['
@@ -31,6 +40,10 @@ class Unavailable(RuntimeError):
 
 
 class NoApi(Unavailable):
+    pass
+
+
+class NoRoom(Unavailable):
     pass
 
 
@@ -63,8 +76,25 @@ def answer(command, what):
     if result.returncode or not lines:
         reason = ' '.join(result.stderr.split()) or f'exit {result.returncode}'
         reason = reason if len(reason) <= 300 else reason[:150] + ' … ' + reason[-150:]
-        raise Unavailable(f'the {what} backend gave no answer: {reason}')
+        refused = result.returncode == 1 and not result.stdout and NO_ROOM.fullmatch(result.stderr)
+        raise (NoRoom if refused else Unavailable)(f'the {what} backend gave no answer: {reason}')
     return lines[-1]
+
+
+def start_vm(command, what):
+    """Start a VM, asking again only while every line of the answer says Coldbox refused it before starting one."""
+    deadline, told = time.monotonic() + POLL_LIMIT, False
+    while True:
+        try:
+            return answer(command, what)
+        except NoRoom:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise
+        if not told:
+            print(f'{what} has no room for a VM; asking again for up to {POLL_LIMIT} s', file=sys.stderr, flush=True)
+            told = True
+        time.sleep(min(POLL_SECONDS, left))
 
 
 def coldbox_host():
@@ -277,7 +307,7 @@ def shell(spec):
         prefix, stop = [engine, 'exec', '-i', name, 'sh', '-c'], [engine, 'rm', '-f', name]
     elif kind in ('coldbox', 'coldbox-api'):
         host, run, what = coldbox_host()
-        name = answer([*run, 'coldbox', 'vm', 'up'], what)
+        name = start_vm([*run, 'coldbox', 'vm', 'up'], what)
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name):
             raise Unavailable(f'the {what} backend named an invalid VM {name!r}')
         prefix = [sys.executable, '-c', REMOTE_EXEC, *SSH, host, name] if host else ['coldbox', 'vm', 'exec', name, '--', 'sh', '-c']

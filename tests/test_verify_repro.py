@@ -481,6 +481,286 @@ class NothingReproducedIsIncomplete(unittest.TestCase):
             code = repro.gate(root, True, reason, details)
         return code, json.loads((root / '.cold/verify-repro.json').read_text())
 
+    def parallel_fixture(self):
+        import subprocess
+        import tempfile
+        root, base, _ = self.repo(self.enterContext(tempfile.TemporaryDirectory()), True)
+        for letter in 'abc':
+            (root / f'test_{letter}.py').write_bytes((root / 'test_value.py').read_bytes())
+        subprocess.run(['git', 'add', '.'], cwd=root, check=True)
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost',
+                        'commit', '-qm', 'more tests'], cwd=root, check=True)
+        return root, ['Change value', '', base, repro.git(root, 'rev-parse', 'HEAD').decode().strip()]
+
+    def test_parallel_proofs_preserve_serial_receipt_and_initialize_once(self):
+        import threading
+        from unittest.mock import patch
+        root, details = self.parallel_fixture()
+
+        def measure(jobs):
+            active = {'--list': set(), '--case': set()}
+            peaks = dict.fromkeys(active, 0)
+            seen = {'--list': 0, '--case': 0}
+            barriers = {phase: threading.Barrier(2, timeout=5) for phase in active} if jobs > 1 else {}
+            lock = threading.Lock()
+            homes = set()
+
+            def replay(command, directory, env, capture=None):
+                phase, path = command[2:4]
+                with lock:
+                    self.assertNotIn(env['HOME'], homes)
+                    homes.add(env['HOME'])
+                    self.assertNotIn(directory, active[phase])
+                    active[phase].add(directory)
+                    peaks[phase] = max(peaks[phase], len(active[phase]))
+                    seen[phase] += 1
+                    wait = jobs > 1 and seen[phase] <= 2
+                if wait:
+                    barriers[phase].wait()
+                with lock:
+                    peaks[phase] = max(peaks[phase], len(active[phase]))
+                    active[phase].remove(directory)
+                if phase == '--list':
+                    Path(command[-1]).write_text('["Check.test_value"]')
+                    return 0
+                capture.append(path)
+                return int(directory.name != 'head')
+
+            with patch.dict(os.environ, COLD_VERIFY_JOBS=str(jobs)), patch.object(repro, 'run_test', replay), \
+                 patch.object(repro, 'project_python', wraps=repro.project_python) as setup:
+                code, receipt = self.gate(root, details)
+            self.assertEqual(code, 0, receipt)
+            self.assertEqual([call.args[2] for call in setup.call_args_list], ['base', 'head', 'again'])
+            self.assertEqual(len(homes), 16)
+            self.assertEqual([(t['name'], t['kind']) for t in receipt['tests']],
+                             [(f'test_{part}.py::Check.test_value', 'proof') for part in ('a', 'b', 'c', 'value')])
+            return peaks, (root / '.cold/verify-repro.json').read_bytes()
+
+        single, expected = measure(1)
+        multiple, actual = measure(4)
+        self.assertEqual(single, {'--list': 1, '--case': 1})
+        self.assertGreater(min(multiple.values()), 1)
+        self.assertEqual(actual, expected)
+        self.assertEqual(repro.git(root, 'worktree', 'list').count(b'\n'), 1)
+
+    def test_parallel_cases_get_isolated_checkouts_across_worker_reuse(self):
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        root, base, _ = self.repo(self.enterContext(tempfile.TemporaryDirectory()), True)
+        writer = (
+            "from pathlib import Path\n"
+            "import unittest\n"
+            "from value import VALUE\n"
+            "class Check(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            "        marker = Path('contaminated.txt')\n"
+            "        self.assertFalse(marker.exists(), 'checkout leaked from another case')\n"
+            "        marker.write_text('written', encoding='utf-8')\n"
+            "        self.assertEqual(VALUE, 1)\n"
+        )
+        for name in ('test_a.py', 'test_b.py', 'test_c.py'):
+            (root / name).write_text(writer, encoding='utf-8')
+        subprocess.run(['git', 'add', '.'], cwd=root, check=True)
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost',
+                        'commit', '-qm', 'dirtying tests'], cwd=root, check=True)
+        head = repro.git(root, 'rev-parse', 'HEAD').decode().strip()
+        with patch.dict(os.environ, COLD_VERIFY_JOBS='2'):
+            code, receipt = self.gate(root, ['Change value', '', base, head])
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual([(t['name'], t['kind']) for t in receipt['tests']],
+                         [(f'test_{part}.py::Check.test_value', 'proof') for part in ('a', 'b', 'c', 'value')])
+        self.assertEqual(repro.git(root, 'worktree', 'list').count(b'\n'), 1)
+
+    def test_parallel_cases_have_independent_git_state(self):
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        root, base, _ = self.repo(self.enterContext(tempfile.TemporaryDirectory()), True)
+        sync = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, other in (('a', 'b'), ('b', 'a')):
+            (root / f'test_{name}.py').write_text(
+                "from pathlib import Path\n"
+                "import subprocess, time, unittest\n"
+                "from value import VALUE\n"
+                "class Check(unittest.TestCase):\n"
+                "    def test_value(self):\n"
+                f"        mine = 'staged_{name}.txt'\n"
+                "        Path(mine).write_text('ok', encoding='utf-8')\n"
+                "        subprocess.run(['git', 'add', mine], check=True)\n"
+                f"        subprocess.run(['git', 'config', '--local', 'coldverify.worker', '{name}'], check=True)\n"
+                f"        subprocess.run(['git', 'tag', 'worker-{name}'], check=True)\n"
+                f"        sync = Path({str(sync)!r})\n"
+                "        side = Path.cwd().name\n"
+                f"        (sync / f'ready_{name}_{{side}}').write_text('1', encoding='utf-8')\n"
+                "        deadline = time.monotonic() + 5\n"
+                f"        peer = sync / f'ready_{other}_{{side}}'\n"
+                "        while not peer.exists() and time.monotonic() < deadline:\n"
+                "            time.sleep(0.01)\n"
+                "        self.assertTrue(peer.exists(), 'workers did not overlap during git mutations')\n"
+                "        staged = subprocess.check_output(['git', 'diff', '--cached', '--name-only'], text=True).splitlines()\n"
+                "        self.assertEqual(staged, [mine])\n"
+                "        worker_cfg = subprocess.check_output(['git', 'config', '--local', '--get', 'coldverify.worker'], text=True).strip()\n"
+                f"        self.assertEqual(worker_cfg, '{name}')\n"
+                "        tags = subprocess.check_output(['git', 'tag', '--list', 'worker-*'], text=True).splitlines()\n"
+                f"        self.assertEqual(tags, ['worker-{name}'])\n"
+                "        objects = [p for p in (Path('.git') / 'objects').rglob('*') if p.is_file()]\n"
+                "        self.assertTrue(objects)\n"
+                "        self.assertTrue(all(p.stat().st_nlink == 1 for p in objects), 'hardlinked git object')\n"
+                "        self.assertEqual(VALUE, 1)\n",
+                encoding='utf-8',
+            )
+        subprocess.run(['git', 'add', '.'], cwd=root, check=True)
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost',
+                        'commit', '-qm', 'git state tests'], cwd=root, check=True)
+        head = repro.git(root, 'rev-parse', 'HEAD').decode().strip()
+        with patch.dict(os.environ, COLD_VERIFY_JOBS='3'):
+            code, receipt = self.gate(root, ['Change value', '', base, head])
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual([(t['name'], t['kind']) for t in receipt['tests']],
+                         [(f'test_{part}.py::Check.test_value', 'proof') for part in ('a', 'b', 'value')])
+        leaked_cfg = subprocess.run(['git', '-C', str(root), 'config', '--local', '--get', 'coldverify.worker'],
+                                    capture_output=True, text=True, check=False)
+        self.assertNotEqual(leaked_cfg.returncode, 0)
+        self.assertEqual(repro.git(root, 'tag', '--list', 'worker-*'), b'')
+        self.assertEqual(repro.git(root, 'worktree', 'list').count(b'\n'), 1)
+
+    def test_parallel_partial_repeat_worktree_failure_leaves_no_registration(self):
+        import shutil
+        import tempfile
+        from unittest.mock import patch
+        root, details = self.parallel_fixture()
+        stale_parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        stale_dir = stale_parent / 'stale-other'
+        repro.git(root, 'worktree', 'add', '--detach', str(stale_dir), details[2])
+        shutil.rmtree(stale_dir)
+        real_setup_git = repro.setup_git
+
+        def fail_after_register(repo, *args):
+            if args[:2] == ('worktree', 'add') and Path(args[3]).name == 'base-again':
+                real_setup_git(repo, *args)
+                shutil.rmtree(args[3])
+                raise repro.NoRepro('git worktree add failed: post-checkout hook failed')
+            return real_setup_git(repo, *args)
+
+        with patch.dict(os.environ, COLD_VERIFY_JOBS='4'), patch.object(repro, 'setup_git', fail_after_register):
+            code, receipt = self.gate(root, details)
+        self.assertEqual((code, receipt['result']), (2, 'INCOMPLETE'))
+        self.assertIn('post-checkout hook failed', receipt['error'])
+        self.assertEqual([(t['name'], t['kind']) for t in receipt['tests']],
+                         [('test_a.py::Check.test_value', 'unconfirmed')])
+        listed = repro.git(root, 'worktree', 'list', '--porcelain').decode()
+        self.assertNotIn('base-again', listed)
+        self.assertIn(str(stale_dir), listed)
+        repro.git(root, 'worktree', 'prune')
+
+    def test_only_sandboxed_base_and_head_environments_are_built_at_the_same_time(self):
+        import threading
+        from unittest.mock import patch
+        original = repro.project_python
+        for exercised, local in ((True, True), (True, False), (False, True)):
+            sandboxed = exercised and local
+            root, details = self.parallel_fixture()
+            both = threading.Barrier(2, timeout=10)
+            events = []
+
+            def setup(directory, scratch, label, *args):
+                events.append(('start', label))
+                if sandboxed and label in ('base', 'head'):
+                    try:
+                        both.wait()
+                    except threading.BrokenBarrierError:
+                        pass
+                built = original(directory, scratch, label, *args)
+                events.append(('end', label))
+                return built
+
+            with self.subTest(exercised=exercised, local=local), \
+                    patch.object(repro.platform, 'system', return_value='Linux'), patch.object(repro, 'project_python', setup):
+                repro.gate(root, True, None, details, exercised, local=local)
+                if sandboxed:
+                    self.assertEqual(sorted(events[:2]), [('start', 'base'), ('start', 'head')])
+                else:
+                    self.assertEqual(events[:4], [('start', 'base'), ('end', 'base'), ('start', 'head'), ('end', 'head')])
+
+    def test_a_failed_base_environment_is_reported_before_a_failed_head_one(self):
+        import threading
+        from unittest.mock import patch
+        root, details = self.parallel_fixture()
+        head_failed = threading.Event()
+
+        def setup(directory, scratch, label, *args):
+            if label == 'head':
+                head_failed.set()
+            else:
+                self.assertTrue(head_failed.wait(10))
+            raise RuntimeError(f'{label} setup failed')
+
+        with patch.object(repro.platform, 'system', return_value='Linux'), patch.object(repro, 'project_python', setup):
+            code = repro.gate(root, True, None, details, True)
+        receipt = json.loads((root / '.cold/verify-repro.json').read_text())
+        self.assertEqual((code, receipt['error']), (1, 'base setup failed'))
+        self.assertEqual(repro.git(root, 'worktree', 'list').count(b'\n'), 1)
+
+    def test_parallel_failed_repeat_setup_records_only_first_unconfirmed(self):
+        from unittest.mock import patch
+        root, details = self.parallel_fixture()
+        original = repro.project_python
+        attempts = []
+
+        def setup(directory, scratch, label, *args):
+            if label == 'again':
+                attempts.append(directory)
+                raise RuntimeError('repeat setup failed')
+            return original(directory, scratch, label, *args)
+
+        with patch.dict(os.environ, COLD_VERIFY_JOBS='4'), patch.object(repro, 'project_python', setup):
+            code, receipt = self.gate(root, details)
+        self.assertEqual((code, receipt['error']), (1, 'repeat setup failed'))
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual([(t['name'], t['kind']) for t in receipt['tests']],
+                         [('test_a.py::Check.test_value', 'unconfirmed')])
+        self.assertEqual(repro.git(root, 'worktree', 'list').count(b'\n'), 1)
+
+    def test_parallel_base_exception_in_repeat_setup_does_not_leak_partial_state(self):
+        from unittest.mock import patch
+        root, details = self.parallel_fixture()
+        original_setup = repro.project_python
+        original_run = repro.run_test
+        attempts = []
+        again_pythons = []
+
+        class StopSetup(BaseException):
+            pass
+
+        def setup(directory, scratch, label, *args):
+            if label == 'again':
+                attempts.append(directory)
+                raise StopSetup('interrupted repeat setup')
+            return original_setup(directory, scratch, label, *args)
+
+        def spy_run(command, directory, *args, **kwargs):
+            if directory.name == 'base-again':
+                again_pythons.append(command[0])
+            return original_run(command, directory, *args, **kwargs)
+
+        with patch.dict(os.environ, COLD_VERIFY_JOBS='4'), \
+             patch.object(repro, 'project_python', setup), \
+             patch.object(repro, 'run_test', spy_run):
+            with self.assertRaises(StopSetup):
+                self.gate(root, details)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(again_pythons, [])
+        self.assertEqual(repro.git(root, 'worktree', 'list').count(b'\n'), 1)
+
+    def test_invalid_jobs_env_fails_repro_gate(self):
+        from unittest.mock import patch
+        root, details = self.parallel_fixture()
+        with patch.dict(os.environ, COLD_VERIFY_JOBS='0'):
+            code, receipt = self.gate(root, details)
+        self.assertEqual(code, 1)
+        self.assertIn('COLD_VERIFY_JOBS', receipt['error'])
+
     def test_a_change_without_a_new_test_is_incomplete_not_a_failure_or_a_pass(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -614,7 +894,8 @@ class ProofMustExerciseTheChange(unittest.TestCase):
     VERSION_TEST = 'import unittest\nimport app\nclass V(unittest.TestCase):\n def test_login_fixed(self):\n  self.assertEqual(app.VERSION, 2)\n'
     LOGIN_TEST = 'import unittest\nimport app\nclass V(unittest.TestCase):\n def test_login_fixed(self):\n  self.assertTrue(app.login(True))\n'
 
-    def gate(self, app, test, exercised=True, base_app=None, app_name='app.py', extra=None, head_extra=None, rename=None):
+    def gate(self, app, test, exercised=True, base_app=None, app_name='app.py', extra=None, head_extra=None, rename=None,
+             base_moved=False):
         import contextlib
         import io
         import subprocess
@@ -645,10 +926,37 @@ class ProofMustExerciseTheChange(unittest.TestCase):
         git('add', '.')
         git('commit', '-qm', 'fix: login with expired session')
         head = git('rev-parse', 'HEAD')
+        if base_moved:
+            git('switch', '-q', 'main')
+            git('commit', '-q', '--allow-empty', '-m', 'main moved')
+            base = git('rev-parse', 'HEAD')
+            git('switch', '-q', 'fix/login')
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             code = repro.gate(root, details=('fix: login with expired session', '', base, head), exercised=exercised)
         receipt = json.loads((root / '.cold/verify-repro.json').read_text())
         return code, receipt
+
+    def test_environments_built_at_the_same_time_pass_a_real_fix(self):
+        import threading
+        from unittest.mock import patch
+        original = repro.project_python
+        together = threading.Barrier(3, timeout=10)
+        overlapped = []
+
+        def setup(directory, scratch, label, *args):
+            if label in ('base', 'head', 'fork'):
+                try:
+                    together.wait()
+                    overlapped.append(label)
+                except threading.BrokenBarrierError:
+                    pass
+            return original(directory, scratch, label, *args)
+
+        with patch.object(repro, 'project_python', setup):
+            code, receipt = self.gate(self.FIXED_LOGIN, self.LOGIN_TEST, base_moved=True)
+        self.assertEqual(sorted(overlapped), ['base', 'fork', 'head'] if repro.platform.system() == 'Linux' else [])
+        self.assertEqual((code, receipt['result']), (0, 'PASS'))
+        self.assertEqual([(t['base_exit'], t['head_exit'], t['kind']) for t in receipt['tests']], [(1, 0, 'proof')])
 
     def test_repro_a_constant_bump_is_not_proof(self):
         code, receipt = self.gate(self.BASE_APP.replace('VERSION = 1', 'VERSION = 2'), self.VERSION_TEST)
@@ -1070,6 +1378,14 @@ class NewFeatureMissingOnBase(unittest.TestCase):
 
     def test_repro_b_an_import_of_the_new_function_is_missing_on_base_and_passes(self):
         self.assertEqual(self.outcome(self.FEATURE, self.IMPORT_TEST), (0, 'PASS', [(3, 0, 'missing-on-base')]))
+
+    def test_parallel_missing_cases_share_one_name_lookup_and_keep_separate_traces(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, COLD_VERIFY_JOBS='3'), patch.object(repro, 'added_names', wraps=repro.added_names) as names:
+            result = self.outcome(self.FEATURE, self.IMPORT_TEST,
+                                  head_extra={'test_a.py': self.IMPORT_TEST, 'test_b.py': self.IMPORT_TEST})
+        self.assertEqual(result, (0, 'PASS', [(3, 0, 'missing-on-base')] * 3))
+        names.assert_called_once()
 
     def test_an_attribute_the_head_adds_is_missing_on_base(self):
         test = 'import unittest\nimport app\nclass M(unittest.TestCase):\n def test_multiply(self):\n  self.assertEqual(app.multiply(2, 3), 6)\n'

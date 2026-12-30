@@ -1,5 +1,6 @@
 """Run the project's declared verification flows (.fleet/flows/*) on the repro base and head."""
 import contextlib
+from decimal import Decimal
 import http.server
 import json
 import os
@@ -27,6 +28,7 @@ FLOWS = '.fleet/flows'
 EVIDENCE = Path('.cold/verify-flows.json')
 REPRO = Path('.cold/verify-repro.json')
 ARTIFACTS = Path('.cold/flows')
+SELF_REPORTED_FAILURE = 'flow_failed'
 PASSED_THROUGH = ('CDP_ENDPOINT',)
 TARGET = 'COLD_DEPLOYED_TARGET'
 PROBE_TIMEOUT = 10
@@ -102,7 +104,7 @@ def run_flow(flow, checkout, side, scratch, saved, extra=None, sandbox_root=None
         except OSError as error:
             output.write(str(error).encode())
             code = 127
-    return code, collect(log, produced, saved)
+    return own_verdict(code, log), collect(log, produced, saved)
 
 
 def kept_member(member, path):
@@ -180,7 +182,8 @@ def run_remote(remote, flow, checkout, side, scratch, saved):
             raise ValueError(f'the backend exited {ran.returncode} but the flow recorded {recorded}')
     except (OSError, ValueError, tarfile.TarError) as error:
         raise verify_backend.Unavailable(f'flow {flow.name} on {side} returned no result from the backend: {error}') from error
-    return ran.returncode, collect(back / 'output.txt', back / 'artifacts', saved), redact(shlex.join([*remote, command]))
+    return (own_verdict(ran.returncode, back / 'output.txt'), collect(back / 'output.txt', back / 'artifacts', saved),
+            redact(shlex.join([*remote, command])))
 
 
 def collect(log, produced, saved):
@@ -191,6 +194,37 @@ def collect(log, produced, saved):
             keep(path, saved / 'artifacts' / path.relative_to(produced))
     return verify_repro.excerpt((saved / 'output.txt').read_text(encoding='utf-8', errors='replace'),
                                       verify_repro.OUTPUT_LIMIT)
+
+
+def reports_failure(value):
+    if isinstance(value, dict):
+        return bool(value.get(SELF_REPORTED_FAILURE)) or any(map(reports_failure, value.values()))
+    return isinstance(value, list) and any(map(reports_failure, value))
+
+
+def not_json(constant):
+    raise ValueError(constant)
+
+
+def failure_record(text):
+    decoder = json.JSONDecoder(parse_float=Decimal, parse_int=Decimal, parse_constant=not_json)
+    start = text.find('{')
+    while start != -1:
+        try:
+            value, end = decoder.raw_decode(text, start)
+            if reports_failure(value):
+                return True
+        except (ValueError, RecursionError):
+            end = start + 1
+        start = text.find('{', end)
+    return False
+
+
+def own_verdict(code, log):
+    if code == 0 and failure_record(log.read_bytes().decode('utf-8', errors='replace')):
+        print('Flow exited 0 but its output has a flow_failed record: recorded as exit 1', flush=True)
+        return 1
+    return code
 
 
 def last_words(root, flow, side):
